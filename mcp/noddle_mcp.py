@@ -2289,6 +2289,10 @@ def _apply_patch_ops(diagram: Any, ops: List[Dict[str, Any]],
         oid = obj.get("id")
         if not isinstance(oid, str) or not SAFE_ID_RE.match(oid):
             raise ToolError(f"ops[{i}]: needs a valid string id")
+        if has_edge:
+            # Shorthand: a bare node id means "attached to that node".
+            obj = {**obj, **{k: {"kind": "floating", "nodeId": obj[k]}
+                             for k in ("source", "target") if isinstance(obj.get(k), str)}}
         idx = next((k for k, x in enumerate(target) if isinstance(x, dict) and x.get("id") == oid), None)
         if verb == "add":
             if idx is not None or any(isinstance(x, dict) and x.get("id") == oid for x in nodes + edges):
