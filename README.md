@@ -55,7 +55,8 @@ to show data moving through your system.
 
 Chat with the board: *"add an error-handling branch"*, *"group these by
 tier"*, image→diagram conversion (whiteboard photo → editable shapes),
-text/Mermaid→diagram. Your key stays in **your browser's localStorage** and
+text/Mermaid→diagram with an optional reference picture and a choice of
+colour styles. Your key stays in **your browser's localStorage** and
 rides each request as a header — the server proxies the call and never stores
 it. A **Test** button proves the key works before you save it.
 
@@ -66,7 +67,7 @@ field is optional — leave it blank for the provider's default.
 
 | Provider | Default model | Vision (image→diagram) |
 |---|---|---|
-| Anthropic (Claude) | `claude-opus-4-8` | ✅ |
+| Anthropic (Claude) | `claude-opus-5` | ✅ |
 | OpenAI | `gpt-4o` | ✅ |
 | Google Gemini | `gemini-2.5-flash` | ✅ |
 | OpenRouter | you pick a `provider/model` slug | depends on model |
@@ -100,8 +101,14 @@ AI simply stays off until you add a key.
 - 🎨 **Real diagramming** — 47 shapes + cloud stencils, rotation, grouping
   (`⌘G`), align/distribute, z-order, text wrap/formatting, type-to-edit,
   rubber-band select across shapes *and* connectors, grid & snap.
-- 👥 **Live collaboration** — shared cursors, presence, per-page sync,
-  anonymous comment threads pinned to shapes, live rename, and per-board
+- ⌨️ **Command palette** (`⌘K`) — every action, tool, shape on the board, page,
+  Library piece and recent board in one search box.
+- 🗺 **Minimap** (`⌥M`) — see the whole board, drag to move the view.
+- 🩻 **X-ray** (`⇧X`) — click a shape to switch it off and see what breaks with
+  it, or colour the board by owner, tech or role.
+- 🎬 **Replay drawing** (`⇧R`) — the page redraws itself in the order it flows.
+- 👥 **Live collaboration** — shared cursors, follow someone's view, quick
+  reactions, presence, per-page sync, anonymous comment threads pinned to shapes, live rename, and per-board
   **version history** with restore.
 - ✦ **AI co-editor (BYOK)** — chat edits, text/Mermaid→diagram, whiteboard
   photo→editable shapes (background jobs), right-click "enrich with AI".
@@ -165,7 +172,8 @@ Single deployable, clean layering:
   are vertical slices.
 - `mcp/` — stdlib-only MCP server for AI agents.
 
-Run the tests: `python -m pytest backend/tests -q` and `cd web && npm run typecheck`.
+Run the tests: `python -m pytest backend/tests mcp -q`, and in `web/`
+`npm run typecheck`, `npm run check:logic`, `npm run check:gif`.
 
 ## Security
 

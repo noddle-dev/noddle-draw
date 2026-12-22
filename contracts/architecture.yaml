@@ -107,6 +107,13 @@ ownership:
     owner: AGENT-ADAPTER
     role: offline CSP-locked headless-Chromium PNG capture of one page
       through the editor's own renderer bundle (web/dist/capture.js)
+  - file: backend/app/services/diagram_layout.py
+    owner: AGENT-DOMAIN
+    role: deterministic layout repair for AI-made boards (overlaps, label gaps,
+      frames that must grow); never touches figurative art
+  - file: backend/app/domain/diagram_metrics.py
+    owner: AGENT-DOMAIN
+    role: grid and text-size constants the layout repair relies on
   - file: backend/app/services/comments.py
     owner: AGENT-DOMAIN
     role: comment thread rules
@@ -192,6 +199,21 @@ ownership:
   - file: web/src/state/collabStore.ts
     owner: AGENT-FE
     role: WS client, localStorage identity, remote-apply pausing
+  - file: web/src/state/xrayStore.ts
+    owner: AGENT-FE
+    role: X-ray view state (failed shapes, direction, lens); never saved
+  - file: web/src/editor-core/diagram/impact.ts
+    owner: AGENT-FE
+    role: pure graph questions behind X-ray (failure reach, lens groups)
+  - file: web/src/editor-core/diagram/inkOrder.ts
+    owner: AGENT-FE
+    role: pure timeline for the drawing replay
+  - file: web/src/features/collab
+    owner: AGENT-FE
+    role: live layer — follow mode, reactions, peer viewports
+  - file: scripts/editor_logic_check.mjs
+    owner: AGENT-FE
+    role: checks for impact, replay order and the palette matcher
   - file: web/src/state/diagramHistory.ts
     owner: AGENT-FE
     role: per-object diff undo/redo (never board snapshots on a live board)

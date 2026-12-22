@@ -123,7 +123,8 @@ flows:
       - Each connects to /ws/documents/{doc_id} — no auth; join requires the
         board's link_policy to grant "view", state broadcast requires "edit".
       - The protocol is full-state last-write-wins — hello/state/cursor up;
-        init/presence/state/cursor/bye/comments down. No CRDT, no OT. A state
+        init/presence/state/cursor/bye/comments down, plus the ephemeral
+        follow/view/react/ink frames (relayed, never stored). No CRDT, no OT. A state
         frame or save carrying its read base merges only the fields its
         author changed, so concurrent edits elsewhere survive (LWW per field).
       - clientId in hello dedups reconnects — a new hello evicts the prior
@@ -143,9 +144,12 @@ flows:
       - No key → fallback chain — the shared Databricks pool when configured,
         else the FreePool (OpenRouter free models behind per-IP limits, a
         global daily budget and optional Turnstile), else 503.
-      - The model returns the FULL updated diagram, or diagram null for a
-        pure question; the server normalizes it (_normalize_full_diagram must
-        round-trip every editor field) and replies with nodes/edges or nulls.
+      - The model answers with add/update/delete ops (none for a pure
+        question). The server applies them to the board it was sent, an update
+        changing only the fields it names, normalizes the result
+        (_normalize_full_diagram must round-trip every editor field), moves
+        only objects this edit added when they overlap, and replies with the
+        full nodes/edges or nulls. A full diagram is still accepted.
       - The CLIENT 3-way merges the result onto the live board — snapshot the
         model saw vs its output vs the current board — so only objects the
         model actually changed are applied and concurrent human edits survive.
