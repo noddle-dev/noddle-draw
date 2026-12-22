@@ -16,6 +16,7 @@ import { poolInfoSync } from "../../shared/poolConfig";
 import { AiKeySettings } from "../ai/AiKeySettings";
 import { SimpleChatStatus } from "./SimpleChatStatus";
 import { askClaudeEdit } from "./claudeEdit";
+import { LiveLayer } from "../collab/LiveLayer";
 
 const STALE_MS = 6000;
 
@@ -125,6 +126,7 @@ export function CanvasCollab() {
   return (
     <>
       <RemoteCursors />
+      <LiveLayer />
       {chromeVisible && !collapsed && <SimpleChatStatus />}
       {chromeVisible && <>
       {collapsed && <button ref={launcherRef} className="canvas-chat-toggle" title="Show AI chat" aria-label="Show AI chat"

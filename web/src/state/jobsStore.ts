@@ -11,10 +11,11 @@
  * Progress is time-based easing toward 90% (the API doesn't stream) computed
  * from the job's server `created_at`, snapping to 100% on completion.
  * Preview thumbnails are object URLs and exist only for THIS session's
- * uploads; history rows fall back to the created board's export.svg.
+ * uploads; history rows use the small thumbnail kept on the job record, then
+ * the created board's export.svg.
  */
 import { create } from "zustand";
-import { ApiError, api, type AiJobOut } from "../shared/api/client";
+import { ApiError, api, type AiJobOut, type AiPalette } from "../shared/api/client";
 import { aiErrorMessage, withAiHints } from "../shared/aiError";
 import { useEditorStore } from "./editorStore";
 
@@ -24,11 +25,13 @@ import { useEditorStore } from "./editorStore";
 async function submitWithRetry(
   file: File,
   prompt: string,
+  thumb: string,
+  palette: AiPalette,
 ): Promise<AiJobOut> {
   const delays = [2000, 5000];
   for (let attempt = 0; ; attempt++) {
     try {
-      return await api.createImageJob(file, prompt);
+      return await api.createImageJob(file, prompt, thumb, palette);
     } catch (err) {
       // Edge/restart errors carry no app detail — just the bare status text.
       // A REAL app 503 ("No API key configured…") must NOT retry.
@@ -43,6 +46,33 @@ async function submitWithRetry(
   }
 }
 
+/**
+ * Downscale an image file to a small JPEG data URL (~≤25KB) that rides along
+ * on the job record — so history can show the uploaded image after reloads.
+ * Best-effort: any failure (odd format, canvas limits) returns "".
+ */
+async function makeThumb(file: File, max = 320): Promise<string> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return "";
+    ctx.fillStyle = "#ffffff"; // JPEG has no alpha — flatten on white
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close();
+    const url = canvas.toDataURL("image/jpeg", 0.72);
+    return url.length <= 120_000 ? url : "";
+  } catch {
+    return "";
+  }
+}
+
 export type JobStatus = "queued" | "processing" | "done" | "error";
 
 export interface Job {
@@ -51,6 +81,8 @@ export interface Job {
   prompt: string;
   /** Object URL of the uploaded image — "" for jobs restored from history. */
   previewUrl: string;
+  /** Small data-URL preview from the server record ("" if none). */
+  thumb: string;
   status: JobStatus;
   progress: number; // 0..1
   createdAt: number; // server epoch seconds
@@ -61,7 +93,7 @@ export interface Job {
 interface JobsState {
   jobs: Job[];
   /** Queue an image→board job on the server (fire-and-forget). */
-  enqueueImageJob: (file: File, prompt: string) => void;
+  enqueueImageJob: (file: File, prompt: string, palette?: AiPalette) => void;
   /** Merge the server-side job history in (called once by JobsTray). */
   loadHistory: () => Promise<void>;
   dismiss: (id: string) => void;
@@ -79,6 +111,7 @@ function fromServer(j: AiJobOut, prev?: Job): Job {
     name: j.name,
     prompt: j.prompt,
     previewUrl: prev?.previewUrl ?? "",
+    thumb: j.thumb ?? "",
     status: j.status,
     // ease toward 90% on wall-clock since the server accepted the job
     progress: running
@@ -135,7 +168,7 @@ async function poll() {
 export const useJobsStore = create<JobsState>((set) => ({
   jobs: [],
 
-  enqueueImageJob(file, prompt) {
+  enqueueImageJob(file, prompt, palette = "board") {
     // optimistic row while the upload POST is in flight
     const localId = `local${++seq}-${Date.now().toString(36)}`;
     const previewUrl = URL.createObjectURL(file);
@@ -146,6 +179,7 @@ export const useJobsStore = create<JobsState>((set) => ({
           name: file.name,
           prompt: prompt.trim(),
           previewUrl,
+          thumb: "",
           status: "queued",
           progress: 0.02,
           createdAt: Date.now() / 1000,
@@ -153,7 +187,8 @@ export const useJobsStore = create<JobsState>((set) => ({
         ...s.jobs,
       ],
     }));
-    submitWithRetry(file, prompt)
+    makeThumb(file)
+      .then((thumb) => submitWithRetry(file, prompt, thumb, palette))
       .then((job) => {
         // swap the optimistic row for the server job, keeping the thumbnail
         set((s) => ({

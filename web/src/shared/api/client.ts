@@ -101,6 +101,10 @@ export interface TextToDiagramOut {
 export type DiagramTextFormat = "text" | "mermaid";
 
 /** One server-side image→board conversion job (see /api/ai/jobs). */
+/** Colour rules for AI-made boards: "board" = the editor's draw palette,
+ * "free" = the prompt's own colours decide. */
+export type AiPalette = "board" | "free";
+
 export interface AiJobOut {
   id: string;
   name: string;
@@ -108,6 +112,8 @@ export interface AiJobOut {
   status: "queued" | "processing" | "done" | "error";
   error: string;
   doc_id: string;
+  /** Small data-URL preview of the upload ("" when none was sent). */
+  thumb?: string;
   created_at: number;
   updated_at: number;
 }
@@ -399,10 +405,18 @@ export const api = {
 
   // ---- background image→board jobs (survive reloads, run in parallel) -------
   /** Queue an image conversion server-side; returns the job record (202). */
-  async createImageJob(file: File, prompt = ""): Promise<AiJobOut> {
+  async createImageJob(
+    file: File,
+    prompt = "",
+    /** Small data-URL preview kept on the job record for the history list. */
+    thumb = "",
+    palette: AiPalette = "board",
+  ): Promise<AiJobOut> {
     const fd = new FormData();
     fd.append("file", file);
     if (prompt.trim()) fd.append("prompt", prompt.trim());
+    if (thumb) fd.append("thumb", thumb);
+    fd.append("palette", palette);
     const res = await fetch(`${BASE}/api/ai/jobs/image-to-svg`, {
       method: "POST",
       headers: await aiHeaders(),
@@ -438,11 +452,13 @@ export const api = {
   async textToDiagram(
     text: string,
     format: DiagramTextFormat,
+    /** `image` = reference picture (data URL); `palette` = colour rules. */
+    opts: { image?: string; palette?: AiPalette } = {},
   ): Promise<TextToDiagramOut> {
     const res = await fetch(`${BASE}/api/ai/text-to-diagram`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(await aiHeaders()) },
-      body: JSON.stringify({ text, format }),
+      body: JSON.stringify({ text, format, ...opts }),
     });
     return json<TextToDiagramOut>(res);
   },

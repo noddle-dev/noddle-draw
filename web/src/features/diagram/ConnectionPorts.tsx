@@ -18,6 +18,7 @@ import type { DiagramEdge, DiagramNode, Vec } from "../../editor-core/diagram";
 import { useEditorStore } from "../../state/editorStore";
 import { useDiagramStore } from "../../state/diagramStore";
 import { panState } from "../../state/panState";
+import { pulseEdgeEnd, snapPulse } from "./tactile";
 import { beginNodeTextEdit } from "./nodeTextEdit";
 import { PORTS } from "./ports";
 import { BindGlow } from "./BindGlow";
@@ -112,6 +113,7 @@ export function ConnectionPorts({
         return { nodeId: hit.nodeId, rel: worldPointToRel(t, hit.point) };
       };
 
+      let engaged: string | null = null; // magnet target, for the snap pulse
       const move = (ev: PointerEvent) => {
         const p = screenToContent(content, ev.clientX, ev.clientY);
         const nodes = useDiagramStore.getState().nodes;
@@ -119,6 +121,9 @@ export function ConnectionPorts({
         // port dot → sticks exactly to the port (Lucid auto-connect feel).
         const hit = snapConnect(nodes, p, node.id, magnetScale());
         const tp = targetPort(hit);
+        const key = hit ? `${hit.nodeId}:${hit.portRel ? `${hit.portRel.x},${hit.portRel.y}` : ""}` : null;
+        if (hit && key !== engaged) snapPulse(hit.point); // tactile "click" as it binds
+        engaged = key;
         onPreviewChange({
           source: { nodeId: node.id, rel },
           cursor: hit ? hit.point : { ...p },
@@ -194,8 +199,9 @@ export function ConnectionPorts({
             sketch: src.sketch,
             wrap: src.wrap,
           });
+          const newEdgeId = mintEdgeId();
           useDiagramStore.getState().addEdge({
-            id: mintEdgeId(),
+            id: newEdgeId,
             source: { kind: "port", nodeId: node.id, rel },
             target: { kind: "floating", nodeId: newId },
             routing: "elbow",
@@ -209,6 +215,7 @@ export function ConnectionPorts({
           });
           const st = useDiagramStore.getState();
           st.setDiagramSelection([newId]);
+          pulseEdgeEnd(newEdgeId, "target");
           const created = st.nodes[newId];
           if (created) beginNodeTextEdit(created); // type the label right away
           useEditorStore.getState().setStatus("Shape added and connected.", "ok");
@@ -233,6 +240,7 @@ export function ConnectionPorts({
         };
         useDiagramStore.getState().addEdge(edge);
         useDiagramStore.getState().setDiagramSelection([edge.id]);
+        pulseEdgeEnd(edge.id, "target");
         useEditorStore.getState().finishToolUse();
       };
       window.addEventListener("pointermove", move);

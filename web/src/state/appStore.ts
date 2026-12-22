@@ -167,6 +167,12 @@ interface AppState {
   /** Keyboard-shortcuts sheet (? key / ☰ → Keyboard shortcuts). */
   shortcutsOpen: boolean;
   setShortcutsOpen: (on: boolean) => void;
+  /** Command palette (⌘K / Ctrl+K, ☰ → Command palette). */
+  paletteOpen: boolean;
+  setPaletteOpen: (on: boolean) => void;
+  /** Minimap island (bottom-left). Persisted per browser; default on. */
+  minimapOpen: boolean;
+  setMinimapOpen: (on: boolean) => void;
   /** Browser preference for the canvas AI composer; messages/drafts stay intact. */
   canvasChatCollapsed: boolean;
   setCanvasChatCollapsed: (collapsed: boolean) => void;
@@ -313,6 +319,16 @@ export const useAppStore = create<AppState>((set, get) => ({
   toggleZen: () => set((s) => ({ zenMode: !s.zenMode })),
   shortcutsOpen: false,
   setShortcutsOpen: (on) => set({ shortcutsOpen: on }),
+  paletteOpen: false,
+  setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
+  minimapOpen: (() => {
+    try { return localStorage.getItem("noddle-minimap") !== "0"; }
+    catch { return true; }
+  })(),
+  setMinimapOpen: (minimapOpen) => {
+    try { localStorage.setItem("noddle-minimap", minimapOpen ? "1" : "0"); } catch { /* optional browser preference */ }
+    set({ minimapOpen });
+  },
   canvasChatCollapsed: (() => {
     try { return localStorage.getItem("noddle-canvas-chat-collapsed") === "1"; }
     catch { return false; }

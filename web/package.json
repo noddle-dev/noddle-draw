@@ -9,7 +9,8 @@
     "build": "vite build && node build-capture.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "check:gif": "node ../scripts/gif_encoder_check.mjs"
+    "check:gif": "node ../scripts/gif_encoder_check.mjs",
+    "check:logic": "node ../scripts/editor_logic_check.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

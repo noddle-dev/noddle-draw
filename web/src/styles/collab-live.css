@@ -1,0 +1,216 @@
+/* ==========================================================================
+   LIVE PRESENCE — follow mode, live reactions, AI ink-in.
+   (features/collab/*, features/ai/AiInkLayer.tsx, editor/Presence.tsx)
+   Motion is transform/opacity only (compositor-friendly); everything has a
+   prefers-reduced-motion fallback at the bottom.
+   ========================================================================== */
+
+.collab-sr {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+}
+
+/* ---- presence avatars as follow buttons -------------------------------- */
+.presence .avatar-btn {
+  font: inherit; font-weight: 700; padding: 0; color: #fff; appearance: none;
+  transition: transform .16s cubic-bezier(.3, 1.4, .5, 1), box-shadow .16s ease;
+}
+.presence .avatar-btn:hover { transform: translateY(-2px) scale(1.06); z-index: 2; }
+.presence .avatar-btn:focus-visible {
+  outline: none; z-index: 2;
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px #6965db;
+}
+.presence .avatar.followed {
+  z-index: 3;
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--peer, #6965db);
+  animation: follow-ava 2.4s ease-in-out infinite;
+}
+.presence .avatar .follows-me {
+  position: absolute; left: -3px; top: -4px; width: 15px; height: 15px; border-radius: 50%;
+  display: grid; place-items: center; background: #fff; color: #2d3142;
+  box-shadow: 0 1px 3px rgba(45, 49, 66, .25);
+}
+@keyframes follow-ava {
+  0%, 100% { box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--peer, #6965db); }
+  50% { box-shadow: 0 0 0 2px #fff, 0 0 0 6px color-mix(in srgb, var(--peer, #6965db) 45%, transparent); }
+}
+
+/* ---- reaction picker ---------------------------------------------------- */
+.react-picker { position: relative; display: flex; }
+.react-trigger { color: var(--text-2); }
+.react-trigger:disabled { opacity: .45; cursor: default; }
+.react-trigger:not(:disabled):hover svg { transform: rotate(-8deg) scale(1.08); }
+.react-trigger svg { transition: transform .18s cubic-bezier(.3, 1.4, .5, 1); }
+.react-pop {
+  position: absolute; top: 46px; right: 0; z-index: 40;
+  display: flex; gap: 2px; padding: 6px;
+  background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: 16px; box-shadow: var(--shadow-float);
+  transform-origin: top right;
+  animation: react-pop-in .18s cubic-bezier(.25, 1.3, .5, 1);
+}
+/* sketchy little tail pointing at the trigger */
+.react-pop::before {
+  content: ""; position: absolute; top: -6px; right: 14px; width: 10px; height: 10px;
+  background: var(--panel); border-left: 1px solid var(--border-strong); border-top: 1px solid var(--border-strong);
+  transform: rotate(45deg); border-top-left-radius: 3px;
+}
+.react-item {
+  position: relative; width: 40px; height: 40px; border: 0; background: transparent;
+  border-radius: 12px; display: grid; place-items: center; cursor: pointer; padding: 0;
+  transition: transform .15s cubic-bezier(.3, 1.5, .5, 1), background .12s ease;
+}
+.react-item:hover, .react-item:focus-visible { background: #f5f4ff; transform: translateY(-3px) rotate(-6deg) scale(1.12); outline: none; }
+.react-item:focus-visible { box-shadow: 0 0 0 2px #6965db; }
+.react-item:active, .react-item.sent { transform: scale(.86); }
+.react-key {
+  position: absolute; right: 2px; bottom: 1px; font: 600 9px/1 var(--font-ui, system-ui);
+  color: #7a8399; opacity: 0; transition: opacity .12s;
+}
+.react-pop:focus-within .react-key, .react-item:hover .react-key { opacity: 1; }
+@keyframes react-pop-in {
+  from { opacity: 0; transform: translateY(-4px) scale(.92); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ---- floating reactions ------------------------------------------------- */
+.live-react {
+  position: absolute; top: 0; left: 0; z-index: 14; pointer-events: none;
+  will-change: transform;
+}
+.live-react-inner {
+  position: relative; left: -19px; top: -19px;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  animation: react-float 2.2s cubic-bezier(.22, .7, .35, 1) forwards;
+  filter: drop-shadow(0 3px 4px rgba(45, 49, 66, .18));
+  will-change: transform, opacity;
+}
+.live-react-glyph {
+  display: block; line-height: 0;
+  animation: react-wiggle 2.2s cubic-bezier(.3, 1.3, .5, 1) forwards;
+}
+.live-react-name {
+  font: 600 9.5px/1 var(--font-ui, system-ui); color: #fff; white-space: nowrap;
+  padding: 2px 6px; border-radius: 999px; max-width: 110px; overflow: hidden; text-overflow: ellipsis;
+  animation: react-name-out 2.2s ease-out forwards;
+}
+@keyframes react-float {
+  0%   { opacity: 0; transform: translate(0, 4px); }
+  10%  { opacity: 1; }
+  55%  { opacity: 1; transform: translate(var(--drift, 0px), -58px); }
+  100% { opacity: 0; transform: translate(calc(var(--drift, 0px) * -0.5), -116px); }
+}
+@keyframes react-wiggle {
+  0%   { transform: scale(.3) rotate(0deg); }
+  14%  { transform: scale(1.22) rotate(var(--tilt, 0deg)); }
+  26%  { transform: scale(1) rotate(0deg); }
+  60%  { transform: scale(1) rotate(calc(var(--tilt, 0deg) * -1)); }
+  100% { transform: scale(.88) rotate(var(--tilt, 0deg)); }
+}
+@keyframes react-name-out { 0%, 30% { opacity: 1; } 50%, 100% { opacity: 0; } }
+
+/* ---- follow mode -------------------------------------------------------- */
+.follow-frame {
+  position: absolute; inset: 6px; z-index: 15; pointer-events: none;
+  border: 3px solid var(--follow, #6965db); border-radius: 16px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .6), inset 0 0 28px color-mix(in srgb, var(--follow, #6965db) 18%, transparent);
+  animation: follow-frame-in .28s ease-out;
+}
+.follow-pill {
+  position: absolute; top: 58px; left: 50%; z-index: 16; transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 6px 0 5px;
+  background: var(--follow, #6965db); color: #fff; border-radius: 999px;
+  font: 500 12.5px/1 var(--font-ui, system-ui); white-space: nowrap;
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--follow, #6965db) 35%, transparent), 0 1px 2px rgba(45, 49, 66, .2);
+  animation: follow-pill-in .3s cubic-bezier(.25, 1.3, .5, 1);
+}
+.follow-pill b { font-weight: 700; max-width: 180px; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: bottom; }
+.follow-dot {
+  width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+  background: #fff; color: var(--follow, #6965db); font: 700 9.5px/1 var(--font-ui, system-ui);
+}
+.follow-stop {
+  width: 22px; height: 22px; border: 0; border-radius: 50%; padding: 0; cursor: pointer;
+  display: grid; place-items: center; color: #fff; background: rgba(255, 255, 255, .2);
+}
+.follow-stop:hover { background: rgba(255, 255, 255, .34); }
+.follow-stop:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+.follow-note {
+  --follow: #2d3142; padding: 0 14px; background: #2d3142;
+  animation: follow-pill-in .3s cubic-bezier(.25, 1.3, .5, 1), follow-note-out .4s ease-in 2.8s forwards;
+}
+.editor.zen .follow-pill, .editor.presenting .follow-pill { top: 16px; }
+@keyframes follow-frame-in { from { opacity: 0; transform: scale(1.012); } to { opacity: 1; transform: none; } }
+@keyframes follow-pill-in { from { opacity: 0; transform: translate(-50%, -8px) scale(.94); } to { opacity: 1; transform: translate(-50%, 0); } }
+@keyframes follow-note-out { to { opacity: 0; transform: translate(-50%, -6px); } }
+
+/* ---- AI ink-in ---------------------------------------------------------- */
+.ai-ink-layer {
+  position: absolute; top: 0; left: 0; z-index: 11; pointer-events: none; overflow: visible;
+}
+.ai-ink { animation: ai-ink-life 2.6s ease-out forwards; }
+.ai-ink-wash {
+  fill: #6965db; opacity: 0;
+  animation: ai-ink-wash 1.3s ease-out forwards;
+}
+.ai-ink-stroke {
+  fill: none; stroke: #6965db; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+  stroke-dasharray: 1 1; stroke-dashoffset: 1;
+  animation: ai-ink-draw .62s cubic-bezier(.45, .05, .3, 1) forwards;
+}
+.ai-ink-edge .ai-ink-stroke { stroke-width: 5; stroke-opacity: .42; }
+.ai-ink-glint {
+  fill: none; stroke: #c9c6f5; stroke-width: 3.2; stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  stroke-dasharray: .12 .88; stroke-dashoffset: .12; opacity: 0;
+  filter: drop-shadow(0 0 3px #8b7cf6);
+  animation: ai-ink-glint 1.1s cubic-bezier(.4, 0, .2, 1) .5s forwards;
+}
+@keyframes ai-ink-draw { to { stroke-dashoffset: 0; } }
+@keyframes ai-ink-wash { 0% { opacity: 0; } 30% { opacity: .13; } 100% { opacity: 0; } }
+@keyframes ai-ink-glint {
+  0% { opacity: 0; stroke-dashoffset: .12; }
+  15% { opacity: 1; }
+  85% { opacity: 1; }
+  100% { opacity: 0; stroke-dashoffset: -.88; }
+}
+@keyframes ai-ink-life { 0%, 70% { opacity: 1; } 100% { opacity: 0; } }
+
+/* ---- reduced motion: same information, no travel ------------------------ */
+@media (prefers-reduced-motion: reduce) {
+  .presence .avatar-btn, .react-item, .react-trigger svg { transition: none; }
+  .presence .avatar-btn:hover, .react-item:hover, .react-item:focus-visible,
+  .react-trigger:not(:disabled):hover svg { transform: none; }
+  .presence .avatar.followed { animation: none; }
+  .react-pop, .follow-frame, .follow-pill { animation: none; }
+  .follow-note { animation: follow-note-out .01s linear 3s forwards; }
+  .live-react-inner { animation: react-fade 2.2s linear forwards; }
+  .live-react-glyph { animation: none; }
+  .live-react-name { animation: none; }
+  .ai-ink-stroke { animation: none; stroke-dashoffset: 0; stroke-dasharray: none; }
+  .ai-ink-glint, .ai-ink-wash { display: none; }
+}
+@keyframes react-fade { 0% { opacity: 0; } 10%, 75% { opacity: 1; } 100% { opacity: 0; } }
+
+/* Phones: the trigger sits mid-row, so a right-anchored row would run off
+   the left edge — pin the row to the viewport instead. */
+@media (max-width: 640px) {
+  .react-pop { position: fixed; top: 54px; right: 8px; left: auto; max-width: calc(100vw - 16px); flex-wrap: wrap; }
+  .react-pop::before { display: none; }
+  .follow-pill { top: 54px; max-width: calc(100vw - 24px); }
+  .follow-pill b { max-width: 120px; }
+}
+
+/* Phones: the reaction button leaves no room beside the tool island (only the
+   lock was visible), so the tools get their own full-width row underneath. */
+@media (max-width: 640px) {
+  .editor.simple .simple-tools { top: 58px; left: 12px; transform: none; max-width: calc(100vw - 24px); }
+  .editor.simple:not(.presenting) .ink-replay-hud { top: 112px; }
+  .editor.simple .follow-pill { top: 112px; }
+  .editor.simple .draw-style { top: 112px; max-height: calc(100dvh - 292px); }
+}
+@media (max-width: 640px) {
+  /* Library and Properties start below that row, or their close button is under it */
+  .editor.simple .ed-panel.right { top: 106px; max-height: calc(100dvh - 118px); }
+}

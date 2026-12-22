@@ -12,6 +12,7 @@
  * snap onto its own far node (degenerate self-loop).
  */
 import type { PointerEvent as ReactPointerEvent } from "react";
+import { pulseEdgeEnd, snapPulse } from "./tactile";
 import { screenToContent } from "../../editor-core";
 import {
   edgePath,
@@ -54,6 +55,8 @@ export function EdgeEndpointHandles({
       const other = which === "source" ? edge.target : edge.source;
       const otherNodeId = other.kind !== "free" ? other.nodeId : undefined;
 
+      let engaged: string | null = null;
+      let bound = false;
       const move = (ev: PointerEvent) => {
         const p = screenToContent(content, ev.clientX, ev.clientY);
         // Magnet: near a shape/port the endpoint LIVE-attaches (the edge
@@ -62,6 +65,9 @@ export function EdgeEndpointHandles({
         const scale = 1 / (useEditorStore.getState().cam.z || 1);
         const hit = snapConnect(nodes, p, otherNodeId, scale);
         onHoverTarget(hit?.nodeId ?? null);
+        if (hit && hit.nodeId !== engaged) snapPulse(hit.point); // magnet engaged
+        engaged = hit?.nodeId ?? null;
+        bound = !!hit;
         // Pin to the EXACT point under the cursor projected onto the target's
         // border (a port at that rel) — same as creating a connection, so
         // editing an endpoint lands where you drop it, not just on the 4 dots.
@@ -80,14 +86,17 @@ export function EdgeEndpointHandles({
           [which]: att,
         } as Partial<DiagramEdge>);
       };
-      const up = () => {
+      const up = (ev: PointerEvent) => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", up);
         onHoverTarget(null);
+        if (bound && ev.type === "pointerup") pulseEdgeEnd(edge.id, which);
         // The attachment (or free point) was already applied during move.
       };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", up);
     };
 
   const ends: { which: "source" | "target"; x: number; y: number }[] = [

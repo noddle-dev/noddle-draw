@@ -37,9 +37,10 @@ export function JobsTray() {
       </div>
       {jobs.map((j) => {
         const openable = j.status === "done" && !!j.docId;
-        // session uploads carry an object-URL preview; history rows fall back
-        // to the created board's rendered SVG
-        const thumb = j.previewUrl || (openable ? `/api/documents/${j.docId}/export.svg` : "");
+        // session uploads carry an object-URL preview; history rows use the
+        // saved upload thumbnail, then the created board's rendered SVG
+        const thumb =
+          j.previewUrl || j.thumb || (openable ? `/api/documents/${j.docId}/export.svg` : "");
         return (
           <div
             key={j.id}

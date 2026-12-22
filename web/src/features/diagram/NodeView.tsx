@@ -14,7 +14,7 @@
  * editorStore content ref; math lives in editor-core. Drag mutates only x/y
  * through moveNode so connected edges re-route on render ("sticky").
  */
-import { useRef, useState } from "react";
+import { memo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent } from "react";
 import { screenToContent } from "../../editor-core";
 import { cycleCss, NODE_ANIM_CYCLE_MS, freedrawPath } from "../../editor-core/diagram";
@@ -29,6 +29,7 @@ import { ConnectionPorts, type PreviewEdge } from "./ConnectionPorts";
 import { shapeElement } from "./ShapePalette";
 import { labelLines } from "./textWrap";
 import { wantsSemanticBadge } from "../../editor-core/diagram/semantics";
+import { useXrayStore } from "../../state/xrayStore";
 import { SemanticBadge, SemanticTooltip } from "./SemanticBadge";
 
 const SELECT_STROKE = "#6965db"; // Excalidraw selection violet
@@ -43,7 +44,14 @@ const HALO = 20;
 // shapeElement (all kinds + icon glyphs) lives in ./ShapePalette — the single
 // source of truth shared by the canvas render and the palette mini-previews.
 
-export function NodeView({
+/** Memoized: DiagramLayer re-renders on EVERY node change (a drag fires one
+ * per pointermove), and without this all N NodeViews re-ran shapeElement +
+ * label wrapping per frame — on a 300-node board dragging one shape stuttered.
+ * Props are the node object (replaced only when THAT node changes) and the
+ * stable setPreview setter, so shallow equality is exact. */
+export const NodeView = memo(NodeViewImpl);
+
+function NodeViewImpl({
   node,
   onPreviewChange,
 }: {
@@ -69,6 +77,7 @@ export function NodeView({
   const browseMode = useEditorStore((s) => s.tool === "select" || s.tool === "pan");
   const shapeRef = useRef<SVGGElement>(null);
   const semantic = wantsSemanticBadge(node);
+  const xrayOpen = useXrayStore((x) => x.open); // its own marks say it already
 
   const onPointerDown = (e: ReactPointerEvent) => {
     if (e.button !== 0) return;
@@ -151,7 +160,9 @@ export function NodeView({
       return out;
     };
 
+    const pid = e.pointerId;
     const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pid) return; // a second finger never drags this shape
       const p = screenToContent(content, ev.clientX, ev.clientY);
       let dx = p.x - start.x;
       let dy = p.y - start.y;
@@ -177,14 +188,19 @@ export function NodeView({
         }
       }
     };
-    const up = () => {
+    const up = (ev: PointerEvent) => {
+      if (ev.pointerId !== pid) return;
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
       useEditorStore.getState().setAlignGuides({ x: [], y: [] });
       useDiagramStore.getState().setDraggingId(null);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    // cancelled touch (or a pinch starting) must END the drag — otherwise
+    // draggingId stayed set and collab merges froze this shape's geometry
+    window.addEventListener("pointercancel", up);
   };
 
   const onDoubleClick = (e: ReactMouseEvent) => {
@@ -369,7 +385,7 @@ export function NodeView({
       {/* Quiet semantic badge (editor-only — stripped from every export and
           capture). Below the resize grips so the NE grip always wins. */}
       {semantic && <SemanticBadge node={node} hovered={hovered} />}
-      {semantic && hovered && !dragging && browseMode && (
+      {!xrayOpen && semantic && hovered && !dragging && browseMode && (
         <SemanticTooltip node={node} anchor={shapeRef.current} />
       )}
       {/* Resize grips LAST so they sit above the connect overlay. */}
@@ -590,10 +606,12 @@ function ResizeHandles({ node }: { node: DiagramNode }) {
       const up = () => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", up);
         useDiagramStore.getState().setDraggingId(null);
       };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", up);
     };
 
   return (

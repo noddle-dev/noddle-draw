@@ -33,6 +33,24 @@ function mintId(): string {
   return Math.random().toString(36).slice(2, 10);
 }
 
+// --- local "shape born" signal (tactile ink-in) ------------------------------
+// Fired ONLY by local user creation paths (add/drop/insert/paste) — never by
+// loadDiagram / mergeDiagram / applyPatch — so a collaborator's shapes, a
+// page switch or an undo never play the creation flourish. Pure signal: the
+// listener (features/diagram/tactile) only animates the DOM.
+type BornListener = (ids: string[]) => void;
+const bornListeners = new Set<BornListener>();
+export function onNodesBorn(fn: BornListener): () => void {
+  bornListeners.add(fn);
+  return () => bornListeners.delete(fn);
+}
+function emitBorn(ids: string[]): void {
+  if (!ids.length) return;
+  for (const fn of bornListeners) {
+    try { fn(ids); } catch { /* cosmetic only */ }
+  }
+}
+
 // In-app clipboard for ⌘C/⌘V/⌘D — module-level (survives selection changes,
 // intentionally NOT the OS clipboard: shapes are app-internal structures).
 let clipboard: { nodes: DiagramNode[]; edges: DiagramEdge[] } | null = null;
@@ -285,6 +303,7 @@ export const useDiagramStore = create<DiagramState>((set, get) => ({
     s.setDiagramMode(true);
     s.applyPatch({ upsertNodes: nodes, upsertEdges: edges });
     set({ diagramSelection: [...nodeIds, ...edgeIds] });
+    emitBorn(nodeIds);
     return { nodeIds, edgeIds };
   },
 
@@ -321,6 +340,7 @@ export const useDiagramStore = create<DiagramState>((set, get) => ({
       nodes: { ...s.nodes, [id]: node },
       diagramSelection: [id],
     }));
+    if (kind !== "freedraw") emitBorn([id]); // live ink must never lag/fade
     return id;
   },
 
@@ -676,6 +696,8 @@ export const useDiagramStore = create<DiagramState>((set, get) => ({
         diagramSelection: [...idMap.values()],
       };
     });
+    const st = get();
+    emitBorn(st.diagramSelection.filter((id) => st.nodes[id]));
   },
 
   duplicateSelection() {

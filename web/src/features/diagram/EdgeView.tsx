@@ -6,7 +6,7 @@
  * two endpoints' node bounds + edge routing so unrelated node moves don't
  * recompute this edge.
  */
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import type {
   CSSProperties,
   PointerEvent as ReactPointerEvent,
@@ -155,7 +155,24 @@ function polylineLength(points: { x: number; y: number }[]): number {
   return len;
 }
 
-export function EdgeView({
+/** The node objects an edge reads (its endpoints). */
+function endNodes(edge: DiagramEdge, nodes: NodeMap): (DiagramNode | undefined)[] {
+  return [edge.source, edge.target].map((a) => (a.kind === "free" ? undefined : nodes[a.nodeId]));
+}
+
+/** Memoized on what the render actually reads: the edge itself and its two
+ * endpoint nodes (geometry + the sketch flag). The route already ignored
+ * bystander moves (see depKey), so skipping those re-renders changes nothing
+ * visible — it only stops every arrow re-rendering on every drag frame. */
+export const EdgeView = memo(EdgeViewImpl, (a, b) => {
+  if (a.edge !== b.edge || a.preview !== b.preview) return false;
+  if (a.nodes === b.nodes) return true;
+  const ea = endNodes(a.edge, a.nodes);
+  const eb = endNodes(b.edge, b.nodes);
+  return ea[0] === eb[0] && ea[1] === eb[1];
+});
+
+function EdgeViewImpl({
   edge,
   nodes,
   preview = false,

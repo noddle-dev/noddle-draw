@@ -8,7 +8,7 @@
  * so collaborators see the restored board immediately (openDoc's programmatic
  * page load is suppressed from the normal change-subscriber).
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type VersionMeta, type VersionOut } from "../../shared/api/client";
 import { useEditorStore } from "../../state/editorStore";
 import { broadcastDiagramNow } from "../../state/collabStore";
@@ -44,10 +44,33 @@ export function HistoryPanel({ docId, onClose }: { docId: string; onClose: () =>
     };
   }, [previewUrl]);
 
+  // Only the LAST clicked version may land: clicking A then B quickly used to
+  // show (and offer to restore) A when its response arrived after B's.
+  const pickSeq = useRef(0);
   const pick = (v: VersionMeta) => {
+    const seq = ++pickSeq.current;
     setSelected(null);
-    void api.getVersion(docId, v.id).then(setSelected).catch(() => setSelected(null));
+    void api.getVersion(docId, v.id)
+      .then((out) => { if (seq === pickSeq.current) setSelected(out); })
+      .catch(() => { if (seq === pickSeq.current) setSelected(null); });
   };
+
+  // Esc closes (the panel had no keyboard way out); focus starts inside it.
+  // (onClose is a fresh closure each parent render — read it through a ref so
+  // this runs once and never steals focus back from the rows.)
+  const popRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    popRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      closeRef.current();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
 
   const restore = async () => {
     if (!selected || busy) return;
@@ -69,9 +92,14 @@ export function HistoryPanel({ docId, onClose }: { docId: string; onClose: () =>
   return (
     <div>
       <div className="menu-backdrop" onClick={onClose} />
-      <div className="menu-pop history-pop" style={{ top: 42 }}>
+      <div ref={popRef} className="menu-pop history-pop" style={{ top: 42 }} role="dialog" aria-label="Version history" tabIndex={-1}>
         <div className="menu-body">
-          <div className="history-title">🕘 Version history</div>
+          <div className="history-title">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ verticalAlign: "-2px", marginRight: 6 }}>
+              <path d="M5.2 12 C5.2 8, 8.4 4.9, 12.2 5 C16 5.1, 19 8.2, 18.9 12.1 C18.8 16, 15.8 19, 12 18.9 C9.6 18.9, 7.4 17.6, 6.3 15.6 M5 7.2 V11.9 H9.6 M12 8.6 V12.3 L14.6 13.8" />
+            </svg>
+            Version history
+          </div>
           {versions === null && <div className="history-empty">Loading…</div>}
           {versions !== null && versions.length === 0 && (
             <div className="history-empty">
@@ -82,6 +110,7 @@ export function HistoryPanel({ docId, onClose }: { docId: string; onClose: () =>
             {versions?.map((v) => (
               <button
                 key={v.id}
+                aria-pressed={selected?.id === v.id}
                 className={`history-row${selected?.id === v.id ? " active" : ""}`}
                 onClick={() => pick(v)}
               >

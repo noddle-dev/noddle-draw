@@ -126,7 +126,7 @@ const ICON_ROLES: Array<[RegExp, string]> = [
   [/lambda|function|cloud-?run|ec2|ecs|eks|fargate|compute|\bvm\b|aks|gke|app-?service|beanstalk|batch|container|kubernetes|server/, "compute"],
   [/user|client|mobile|browser|laptop|desktop|device/, "client"],
 ];
-/** fill/stroke palette → role (board palette, ADR-0009 accent). */
+/** fill/stroke palette → role (board palette). */
 const COLOR_ROLES: Record<string, string> = {
   "#dbeafe": "client", "#2563eb": "client",
   "#dcfce7": "service", "#16a34a": "service",
@@ -190,7 +190,7 @@ export function roleFromIcon(key: string | undefined): string | undefined {
   return undefined;
 }
 
-function inferRole(n: DiagramNode): { role?: string; source?: RoleSource } {
+export function inferRole(n: DiagramNode): { role?: string; source?: RoleSource } {
   const explicit = metaRole(n);
   if (explicit) return { role: explicit, source: "meta" };
   const byIcon = roleFromIcon(n.iconKey);

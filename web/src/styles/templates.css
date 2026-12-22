@@ -147,3 +147,9 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Template-card mini-render (Thumbnails.MiniDiagram): crisp hairlines at any
+   board size. Strokes are non-scaling and capped thin (CSS beats the
+   presentation attribute), so a 2px board stroke stays light at card size. */
+.tpl-mini-svg { background: none; border: 0; box-shadow: none; }
+.tpl-mini-svg * { vector-effect: non-scaling-stroke; stroke-width: 1px; }

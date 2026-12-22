@@ -3,7 +3,7 @@
  * (Excalidraw help dialog). Pure presentation: every key listed here is
  * handled in Canvas.tsx / SimpleMode.tsx — keep the two in sync.
  */
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useAppStore } from "../../state/appStore";
 
 const GROUPS: { title: string; rows: [string, string][] }[] = [
@@ -35,7 +35,16 @@ const GROUPS: { title: string; rows: [string, string][] }[] = [
     title: "View",
     rows: [
       ["Space drag", "Pan the canvas"], ["⌘ + / ⌘ −", "Zoom"], ["⌘ 0 · ⇧ 1", "Fit to view"],
-      ["⌥ Z", "Zen mode"], ["⌘ ⇧ C", "Copy as PNG"], ["⌘ S", "Save now"], ["?", "This sheet"],
+      ["⌥ Z", "Zen mode"], ["⌥ M", "Minimap"], ["⌘ ⇧ C", "Copy as PNG"], ["⌘ S", "Save now"],
+      ["⌘ K", "Command palette"], ["⇧ R", "Replay drawing"], ["⇧ X", "X-ray: what breaks?"], ["?", "This sheet"],
+    ],
+  },
+  {
+    title: "Present",
+    rows: [
+      ["→ / Space", "Next slide"], ["←", "Previous slide"], ["Home / End", "First / last slide"],
+      ["F", "Focus content"], ["⇧ 1", "Fit slide"], ["K", "Laser pointer"], ["H", "Pan"],
+      ["C", "Hide / show controls"], ["Esc", "End the presentation"],
     ],
   },
 ];
@@ -43,21 +52,40 @@ const GROUPS: { title: string; rows: [string, string][] }[] = [
 export function ShortcutsDialog() {
   const open = useAppStore((s) => s.shortcutsOpen);
   const close = () => useAppStore.getState().setShortcutsOpen(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
+    // A real modal: focus moves in (and back out on close), Tab stays inside,
+    // and the editor's tool keys don't fire behind it (pressing R with the
+    // sheet open used to arm the rectangle tool underneath).
+    const back = document.activeElement as HTMLElement | null;
+    dialogRef.current?.querySelector<HTMLElement>(".kbd-dialog-x")?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
+      if (e.key === "Escape" || (e.key === "?" && !e.metaKey && !e.ctrlKey)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         close();
+        return;
       }
+      if (e.key === "Tab") {
+        // The close button is the sheet's only control — hold focus on it.
+        e.preventDefault();
+        dialogRef.current?.querySelector<HTMLElement>(".kbd-dialog-x")?.focus();
+        return;
+      }
+      e.stopImmediatePropagation();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      if (back?.isConnected) back.focus({ preventScroll: true });
+    };
   }, [open]);
   if (!open) return null;
   return (
     <div className="kbd-dialog-backdrop" onPointerDown={close}>
       <div
+        ref={dialogRef}
         className="kbd-dialog"
         role="dialog"
         aria-modal="true"

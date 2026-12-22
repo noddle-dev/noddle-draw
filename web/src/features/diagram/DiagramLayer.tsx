@@ -21,6 +21,8 @@ import { BendHandle } from "./BendHandle";
 import { NodeView, RotateHandle } from "./NodeView";
 import { SelectionFrame } from "./SelectionFrame";
 import { BIND_GLOW_FILTER, BindGlow } from "./BindGlow";
+import "./tactile"; // wires the local ink-in flourish (view-only)
+import { XrayLayer } from "../xray";
 import type { PreviewEdge } from "./ConnectionPorts";
 import type { ArrowHead, DiagramEdge, DiagramNode } from "../../editor-core/diagram";
 
@@ -252,6 +254,13 @@ export function DiagramLayer() {
       {/* rotate grip for the selected node — TOP-most so no edge hit-path
           can steal its pointerdown. */}
       {selNode && <RotateHandle node={selNode} />}
+
+      {/* transient tactile/ink-replay effects (features/diagram/tactile,
+          features/canvas/inkReplay) are appended here imperatively. React
+          renders it EMPTY so it never reconciles those children; editor-only
+          so no export/capture ever bakes them. */}
+      <XrayLayer />
+      <g id="ink-fx" data-editor-only="1" pointerEvents="none" />
     </g>
   );
 }

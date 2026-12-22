@@ -34,11 +34,13 @@ import {
   type ExportScope,
 } from "../toolbar/useExport";
 import { exportBoardJson, exportMermaid } from "./boardExports";
+import { playInkReplay } from "../canvas/inkReplay";
+import { openXray } from "../xray";
 
 type IconName =
   | "plus" | "clock" | "upload" | "save" | "copy" | "pencil" | "folder"
   | "download" | "play" | "history" | "share" | "grid" | "eye" | "chev" | "check" | "keys"
-  | "spark" | "overview";
+  | "spark" | "overview" | "search";
 
 export type { ExportScope };
 
@@ -77,6 +79,7 @@ function Ico({ name }: { name: IconName }) {
       </>
     ),
     spark: <path d="M12 4.5 C12.6 8.6, 13.6 10.6, 19.5 12 C13.6 13.4, 12.6 15.4, 12 19.5 C11.4 15.4, 10.4 13.4, 4.5 12 C10.4 10.6, 11.4 8.6, 12 4.5 Z" />,
+    search: <path d="M10.6 4.6 C14 4.5, 16.6 7.1, 16.5 10.5 C16.4 13.9, 13.9 16.4, 10.5 16.4 C7.1 16.3, 4.6 13.8, 4.7 10.4 C4.8 7.1, 7.3 4.7, 10.6 4.6 Z M15 15 L19.6 19.6" />,
     keys: <path d="M4 7.2 C4 6.6, 20 6.5, 20 7.2 L19.9 16.9 C19.9 17.5, 4.1 17.5, 4.1 16.9 Z M7 10.2 H8 M10.5 10.2 H11.5 M14 10.2 H15 M17 10.2 H17.2 M7.6 14 C10.4 13.9, 13.6 14.1, 16.4 14" />,
   };
   return (
@@ -127,6 +130,7 @@ export function SimpleFileMenu({
   const gridOn = useAppStore((s) => s.gridOn);
   const snapOn = useAppStore((s) => s.snapOn);
   const pageBackdrop = useAppStore((s) => s.pageBackdrop);
+  const minimapOpen = useAppStore((s) => s.minimapOpen);
   const commentsVisible = useCommentsStore((s) => s.commentsVisible);
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -314,6 +318,8 @@ export function SimpleFileMenu({
           {check("Page backdrop", pageBackdrop, () => useAppStore.getState().togglePageBackdrop(),
             "The white page behind your shapes. Off = an infinite canvas")}
           {check("Show comments", commentsVisible, () => useCommentsStore.getState().toggleCommentsVisible())}
+          {check("Minimap (⌥M)", minimapOpen, () => useAppStore.getState().setMinimapOpen(!minimapOpen),
+            "The page at a glance — click or drag it to move around")}
           {check("Zen mode (⌥Z)", false, () => { onClose(); useAppStore.getState().toggleZen(); },
             "Hide every toolbar — just the board")}
         </div>
@@ -321,8 +327,11 @@ export function SimpleFileMenu({
 
       <div className="simple-menu-sep" />
       {row("Present", "play", () => useAppStore.getState().setPresenting(true), { disabled: !docId })}
+      {row("X-ray: what breaks?", "eye", () => openXray("impact"), { disabled: !docId, hint: "⇧X" })}
+      {row("Replay drawing", "pencil", () => void playInkReplay(), { disabled: !docId, hint: "⇧R" })}
       {row("Version history", "history", onHistory, { disabled: !docId })}
       {row("Share…", "share", onShare, { disabled: !docId })}
+      {row("Command palette", "search", () => useAppStore.getState().setPaletteOpen(true), { hint: "⌘K" })}
       {row("Keyboard shortcuts", "keys", () => useAppStore.getState().setShortcutsOpen(true), { hint: "?" })}
     </div>
   );
