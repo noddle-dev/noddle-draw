@@ -163,6 +163,13 @@ def test_acceptance_criteria_are_covered(spec):
 # HTTP surface — every contract operation is a real route, and vice versa
 # ---------------------------------------------------------------------------
 
+def _routes(app):
+    """Every live route: FastAPI keeps included routers nested in app.routes."""
+    from fastapi.routing import iter_route_contexts
+
+    return [c.original_route for c in iter_route_contexts(app.routes)]
+
+
 _HTTP_METHODS = {"get", "post", "put", "patch", "delete"}
 
 
@@ -171,7 +178,7 @@ def test_contract_paths_match_live_routes_both_ways(app, contract):
 
     live = {
         (r.path, m)
-        for r in app.routes
+        for r in _routes(app)
         if isinstance(r, APIRoute) and r.path.startswith("/api/")
         for m in r.methods - {"HEAD", "OPTIONS"}
     }
@@ -199,7 +206,7 @@ def test_no_listing_delete_or_policy_toggle_route(app):
 
     live = {
         (r.path, m)
-        for r in app.routes
+        for r in _routes(app)
         if isinstance(r, APIRoute)
         for m in r.methods
     }
@@ -587,7 +594,7 @@ def test_collab_room_is_full_state_lww_and_evicts_duplicate_client_ids(app):
     state_1 = {"nodes": [{"id": "n1"}], "edges": []}
     state_2 = {"nodes": [{"id": "n2"}], "edges": []}
 
-    with client.websocket_connect(ws_url) as a, client.websocket_connect(ws_url) as o:
+    with client, client.websocket_connect(ws_url) as a, client.websocket_connect(ws_url) as o:
         a.send_json({"t": "hello", "name": "A", "color": "#111111", "clientId": "ca"})
         assert _next_frame(a, "init")["t"] == "init"
         o.send_json({"t": "hello", "name": "O", "color": "#333333", "clientId": "co"})

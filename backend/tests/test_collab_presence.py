@@ -31,7 +31,7 @@ def test_same_client_id_dedups_presence(app):
         "/api/documents/new", json={"name": "b", "svg": SVG}
     ).json()["id"]
 
-    with client.websocket_connect(f"/ws/documents/{doc_id}") as ws1:
+    with client, client.websocket_connect(f"/ws/documents/{doc_id}") as ws1:
         ws1.send_json({"t": "hello", "name": "74", "color": "#c00", "clientId": "same"})
         assert len(_last_presence(ws1)) == 1
 
@@ -52,7 +52,7 @@ def test_distinct_client_ids_are_two_peers(app):
         "/api/documents/new", json={"name": "b", "svg": SVG}
     ).json()["id"]
 
-    with client.websocket_connect(f"/ws/documents/{doc_id}") as ws1:
+    with client, client.websocket_connect(f"/ws/documents/{doc_id}") as ws1:
         ws1.send_json({"t": "hello", "name": "A", "color": "#c00", "clientId": "aaa"})
         _last_presence(ws1)
         with client.websocket_connect(f"/ws/documents/{doc_id}") as ws2:
