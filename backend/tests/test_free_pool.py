@@ -83,7 +83,7 @@ def client(tmp_path, monkeypatch) -> TestClient:
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
     captured: dict = {}
 
-    def fake_text_to_diagram(self, text, format="diagram", settings=None):  # noqa: ANN001, A002
+    def fake_text_to_diagram(self, text, format="diagram", settings=None, **_kw):  # noqa: ANN001, A002
         captured["settings"] = settings
         return {"nodes": [], "edges": []}
 

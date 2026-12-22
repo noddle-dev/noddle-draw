@@ -19,8 +19,11 @@ X-Client-Id localStorage UUID) — a history bucket, not an identity.
 
 Job record shape (jsonb / file dict — one shape everywhere)::
 
-    {id, user_id, name, prompt, status: queued|processing|done|error,
+    {id, user_id, name, prompt, thumb, status: queued|processing|done|error,
      error: "", doc_id: "", created_at, updated_at}
+
+``thumb`` is a small client-made data-URL preview of the uploaded image (may
+be "") — it lets the history show WHAT was uploaded after the bytes are gone.
 """
 from __future__ import annotations
 
@@ -137,6 +140,8 @@ class AIJobService:
         media_type: str,
         backend: ProviderSettings | None,
         now: float,
+        thumb: str = "",
+        palette: str = "board",
     ) -> dict:
         """Queue one conversion; returns the job record immediately."""
         job = {
@@ -144,6 +149,7 @@ class AIJobService:
             "user_id": user_id,
             "name": name,
             "prompt": prompt,
+            "thumb": thumb,
             "status": "queued",
             "error": "",
             "doc_id": "",
@@ -151,8 +157,14 @@ class AIJobService:
             "updated_at": now,
         }
         self._live.add(job["id"])
-        self._save_record(job)
-        self._pool.submit(self._run, dict(job), raw, media_type, backend)
+        try:
+            self._save_record(job)
+            self._pool.submit(self._run, dict(job), raw, media_type, backend, palette)
+        except BaseException:
+            # Nothing will ever run this job: forget it, or it would sit in
+            # _live forever, immune to healing.
+            self._live.discard(job["id"])
+            raise
         return job
 
     def _run(
@@ -161,18 +173,22 @@ class AIJobService:
         raw: bytes,
         media_type: str,
         backend: ProviderSettings | None,
+        palette: str = "board",
     ) -> None:
         import time as _time
 
         job.update(status="processing", updated_at=_time.time())
-        self._save_record(job)
+        try:
+            self._save_record(job)
+        except Exception:  # noqa: BLE001 — a status blip must not stop the job
+            logger.exception("ai job %s could not persist 'processing'", job["id"])
         try:
             for attempt, backoff in enumerate((*_BACKOFFS, None)):
                 try:
                     # PREDEFINED shapes, not a freeform SVG reproduction —
                     # the board must be editable like any drawn diagram.
                     diagram = self._ai.image_to_diagram(
-                        raw, media_type, job["prompt"], settings=backend
+                        raw, media_type, job["prompt"], settings=backend, palette=palette
                     )
                     break
                 except AIRetryable as e:

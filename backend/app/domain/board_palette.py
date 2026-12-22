@@ -29,7 +29,8 @@ STYLE_PAIRS: tuple[tuple[str, str, str], ...] = (
     ("Ember", "#eb6c36", "#fef9c3"),
 )
 
-PALETTES = ("board",)
+#: "board" = the draw palette, enforced; "free" = the prompt's own style decides.
+PALETTES = ("board", "free")
 DEFAULT_PALETTE = "board"
 
 

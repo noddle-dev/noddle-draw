@@ -201,6 +201,21 @@ def test_clone_then_patch_with_inline_capture_completes_in_one_write(env, monkey
     assert final_nodes[clone_b]["fill"] == "#fef9c3"
 
 
+def test_patch_board_takes_a_bare_node_id_as_an_edge_end(env):
+    _, c, agent, doc, client = env
+    b = agent()
+    client.put(f"/api/documents/{doc}", json={"svg": "<svg/>", "diagram": {"pages": [
+        {"id": "p1", "name": "P1", "nodes": [], "edges": []}]}})
+    call(c, b, "patch_board", {"doc_id": doc, "ops": [
+        {"op": "add", "node": {"id": "a", "x": 0, "y": 0}},
+        {"op": "add", "node": {"id": "b", "x": 400, "y": 0}},
+        {"op": "add", "edge": {"id": "e", "source": "a", "target": "b"}},
+    ]})
+    page = client.get(f"/api/documents/{doc}").json()["diagram"]["pages"][0]
+    edge = page["edges"][0]
+    assert [edge["source"]["nodeId"], edge["target"]["nodeId"]] == ["a", "b"]
+
+
 def test_compact_get_board_strips_defaults_and_filters_nodes(env):
     _, c, agent, doc, client = env
     b = agent()

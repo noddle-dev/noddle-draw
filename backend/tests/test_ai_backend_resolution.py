@@ -18,7 +18,7 @@ from app.services.ai import AIService, ProviderSettings
 def client(tmp_path, monkeypatch) -> TestClient:
     captured: dict = {}
 
-    def fake_text_to_diagram(self, text, format="diagram", settings=None):  # noqa: ANN001, A002
+    def fake_text_to_diagram(self, text, format="diagram", settings=None, **_kw):  # noqa: ANN001, A002
         captured["settings"] = settings
         return {"nodes": [], "edges": []}
 

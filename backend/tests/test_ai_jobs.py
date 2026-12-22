@@ -32,7 +32,7 @@ class FakeAI:
         self.fail = fail
         self.calls = 0
 
-    def image_to_diagram(self, raw, media_type, prompt, settings=None):  # noqa: ANN001
+    def image_to_diagram(self, raw, media_type, prompt, settings=None, palette="board"):  # noqa: ANN001
         self.calls += 1
         if self.fail:
             raise AIUnavailable("provider says no")
@@ -119,7 +119,7 @@ class FlakyAI(FakeAI):
         self.fail_times = fail_times
         self.forever = forever
 
-    def image_to_diagram(self, raw, media_type, prompt, settings=None):  # noqa: ANN001
+    def image_to_diagram(self, raw, media_type, prompt, settings=None, palette="board"):  # noqa: ANN001
         self.calls += 1
         if self.forever or self.calls <= self.fail_times:
             raise AIRetryable("model is overloaded")
@@ -169,3 +169,31 @@ def test_orphaned_running_job_heals_to_error_on_read(tmp_path):
     # and the healing persisted
     again = svc.get("client-uuid-1", "deadbeef0000")
     assert again is not None and again["status"] == "error"
+
+
+def test_thumb_and_palette_travel_with_the_job(tmp_path):
+    seen = {}
+
+    class SpyAI(FakeAI):
+        def image_to_diagram(self, raw, media_type, prompt, settings=None, palette="board"):  # noqa: ANN001
+            seen["palette"] = palette
+            return super().image_to_diagram(raw, media_type, prompt)
+
+    svc, _ = make(tmp_path, SpyAI())
+    job = svc.submit(user_id="c1", name="s.png", prompt="", raw=b"x", media_type="image/png",
+                     backend=None, now=time.time(), thumb="data:image/png;base64,AAAA", palette="free")
+    done = wait_done(svc, "c1", job["id"])
+    assert done["status"] == "done" and done["thumb"] == "data:image/png;base64,AAAA"
+    assert seen["palette"] == "free"
+
+
+def test_a_job_that_cannot_be_saved_is_forgotten(tmp_path):
+    svc, _ = make(tmp_path, FakeAI())
+
+    def broken(_job):
+        raise OSError("disk full")
+
+    svc._save_record = broken  # type: ignore[method-assign]
+    with pytest.raises(OSError):
+        submit(svc)
+    assert svc._live == set()

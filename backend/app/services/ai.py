@@ -42,6 +42,7 @@ from __future__ import annotations
 import base64
 import configparser
 import json
+import logging
 import os
 import re
 import threading
@@ -50,16 +51,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from app.domain import board_palette
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
-from pydantic import BaseModel
-
+from app.domain import board_palette
 from app.domain.diagram_metadata import sanitize_object_meta
 from app.security import egress
 from app.security.svg_sanitizer import sanitize_svg
+from app.services.diagram_layout import repair_layout
+
+logger = logging.getLogger(__name__)
 
 # Databricks serving-endpoint name for Claude Opus 4.8. Override per workspace
 # via DATABRICKS_CLAUDE_ENDPOINT — endpoint names are workspace-specific.
@@ -92,11 +93,15 @@ _HTTP_TIMEOUT = 150  # seconds per request — edit-diagram on a big board is sl
 # some OpenRouter routes) legitimately exceed 150s. The call runs in the
 # background jobs queue, so a longer wait is fine.
 _IMAGE_TIMEOUT = 300
+# Output cap for whole-board generations and chat edits. It has to be a value
+# every bring-your-own-key model accepts (several refuse anything above 16k);
+# a reply cut at the cap is still closed and parsed by _loads_lenient.
+_BOARD_MAX_TOKENS = 16000
 
 # --- BYOK provider defaults --------------------------------------------------
 # Default model per provider when a user brings their own key. A user-set
 # ``AISettings.model`` overrides these (empty ⇒ default).
-ANTHROPIC_MODEL = "claude-opus-4-8"  # native Anthropic API model id
+ANTHROPIC_MODEL = "claude-opus-5"  # native Anthropic API model id
 ANTHROPIC_VERSION = "2023-06-01"
 OPENAI_MODEL = "gpt-4o"
 # ⚠ gemini-2.0-flash was shut down by Google on 2026-06-01 — 2.5-flash is the
@@ -109,8 +114,11 @@ GEMINI_MODEL = "gemini-2.5-flash"
 # OpenRouter is a preset OpenAI-compatible aggregator: fixed base URL, the user
 # only brings a key + picks a model slug (provider/model).
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
-# Sensible mid-2026 default (good cost/quality); users pick any slug in the UI.
-OPENROUTER_MODEL = "anthropic/claude-sonnet-4.6"
+# Default slug for BYOK OpenRouter profiles that leave the model empty. It must
+# be a slug OpenRouter actually serves: "anthropic/claude-sonnet-4.6" never
+# existed there, so every such call failed. Sonnet 5 is
+# vision-capable, supports response_format, cheaper than Sonnet 4.6.
+OPENROUTER_MODEL = "anthropic/claude-sonnet-5"
 
 PROVIDER_DEFAULT_MODELS = {
     "claude": ANTHROPIC_MODEL,
@@ -153,13 +161,20 @@ _NO_CONFIG_MSG = (
 
 
 
-def _on_palette(diagram: dict) -> dict:
-    """Snap a freshly generated board to the draw palette (in place)."""
+def _finish_generated(action: str, nodes: list, edges: list, palette: str) -> dict:
+    """What every freshly generated board goes through: overlapping boxes are
+    separated, labelled arrows get room, and the draw palette is applied unless
+    the prompt brought its own style."""
     try:
-        board_palette.enforce(diagram.get("nodes") or [], diagram.get("edges") or [])
-    except Exception:  # never fail a generation over styling
-        pass
-    return diagram
+        fixes = repair_layout(nodes, edges)
+        if fixes:
+            logger.info("%s layout repair: %d fixes", action, len(fixes))
+        if board_palette.resolve_palette(palette) == "board":
+            board_palette.enforce(nodes, edges)
+    except Exception:  # noqa: BLE001 — never fail a generation over styling
+        logger.exception("%s post-processing failed", action)
+    return {"nodes": nodes, "edges": edges}
+
 
 class AIUnavailable(Exception):
     """The AI provider cannot be reached (no config / auth failure). -> 503."""
@@ -186,28 +201,6 @@ class AIBadOutput(Exception):
         self.raw = raw
 
 
-# --- structured-output schema for text_to_diagram -------------------------
-
-
-class NodeSpec(BaseModel):
-    id: str
-    label: str
-    kind: Literal["rect", "rounded", "ellipse", "diamond"] = "rounded"
-    col: int  # grid column 0..N
-    row: int  # grid row 0..N
-
-
-class EdgeSpec(BaseModel):
-    source: str
-    target: str
-    label: str | None = None
-
-
-class DiagramSpec(BaseModel):
-    nodes: list[NodeSpec]
-    edges: list[EdgeSpec]
-
-
 # --- prompts ---------------------------------------------------------------
 
 IMAGE_PROMPT = (
@@ -226,66 +219,213 @@ IMAGE_PROMPT = (
     "code fences."
 )
 
-_DIAGRAM_RULES = (
-    "Model the flow as nodes and directed edges:\n"
-    "- decision points / branches -> kind \"diamond\"\n"
-    "- start and end nodes -> kind \"ellipse\"\n"
-    "- ordinary steps / actions -> kind \"rounded\"\n"
-    "- data stores / plain boxes -> kind \"rect\"\n"
-    "Assign a sensible grid layout with col/row (roughly top-to-bottom, or "
-    "left-to-right for wide flows). No two nodes may share the same col+row. "
-    "Give every node a short, stable id (letters, digits, underscores) and a "
-    "human-readable label. Edges reference nodes by id; add an edge label only "
-    "when it clarifies a branch (e.g. \"yes\"/\"no\")."
+# --- shared board-prompt sections (single source of truth) -----------------
+# Used by edit_diagram (chat co-editor), text_to_diagram and image_to_diagram.
+# Stable content lives in the SYSTEM message so providers can cache it and the
+# per-turn user message stays small.
+
+_BOARD_MODEL = (
+    "## Board model\n"
+    '- node: {"id","kind","x","y" (top-left),'
+    '"w","h","text","fill","stroke","strokeWidth",'
+    '"anim"?:"pulse|glow|breathe|wobble","animSpeed"?:0.5|1|2}\n'
+    '  "text" may contain \\n — the renderer draws multi-line labels.\n'
+    '  Optional text/format fields (omit for the default look): "fontSize" '
+    '(px, default 14), "bold":true, "italic":true, "textColor", '
+    '"fontFamily":"sans|mono|serif" (default sans — mono for technical values), "letterSpacing" (px, for small uppercase tags), '
+    '"textAlign":"left|center|right", "wrap":true (auto-break long labels), '
+    '"opacity" 0..1, "cornerRadius" (px, rect/rounded), '
+    '"strokeDash":"dashed|dotted", "underline":true, "rotation":degrees '
+    'clockwise around the node center, "sketch":true (hand-drawn wobbly look, '
+    "Excalidraw-style).\n"
+    "  Each of these applies to a node's WHOLE label — there is no per-line "
+    "formatting, so a name in one size over a sublabel in another is TWO "
+    "nodes.\n"
+    '  More optional node fields: "groupId" (nodes sharing it move as one), '
+    '"iconKey" (stencil glyph id, kind "icon"), "imageHref" (data:image/… '
+    'URL, kind "image"), "z" (paint order, higher = on top) — echo them '
+    "back EXACTLY on nodes you keep.\n"
+    '- TEXT-ONLY labels (board title, row/axis labels, annotations): a node '
+    'with fill AND stroke "transparent" (board title: fontSize 24, bold).\n'
+    '- node "kind" — pick by MEANING, never default everything to a box:\n'
+    "  rect | rounded | ellipse | diamond | process | terminator | document | "
+    "parallelogram | cylinder | hexagon | manualInput | delay | display | "
+    "card | internalStorage | note | sticky | actor | triangle | pentagon | "
+    "star | cross | cloud | callout | trapezoid | octagon | semicircle | "
+    "ring | shield | lightning | heart | banner | line | curve | curveDown | "
+    "multiDocument | "
+    "storedData | queue | loopLimit | merge | offPage | arrowRight | "
+    "arrowLeft | arrowDouble | chevron | umlClass | package | component | "
+    "paperTape | summingJunction | orJunction | braceRight | braceLeft | "
+    "bracketLeft | bracketRight | table | tableHeader\n"
+    "  Semantic mapping: database/data store -> cylinder; message queue/"
+    "topic/buffer -> queue; file/report -> document (many -> multiDocument); "
+    "input/output data -> parallelogram; user/person/role -> actor; "
+    "internet/external cloud/SaaS -> cloud; service/microservice/module -> "
+    "component; deployable/library -> package; class/entity with fields -> "
+    "umlClass; decision/branch -> diamond; start/end -> terminator or "
+    "ellipse; process step -> rounded or process; annotation -> note or "
+    "sticky; security/policy -> shield; event/trigger -> lightning; "
+    "sequential log/punched tape -> paperTape; merge point of several flows -> "
+    "summingJunction (and/sum) or orJunction (either/or); side remark bracketing "
+    "a region -> braceRight/braceLeft/bracketLeft/bracketRight; tabular data or "
+    "a matrix -> table (tableHeader when the first row is a header).\n"
+    "- CONTAINERS/GROUPS are a convention: a large rect node acts as a group "
+    'frame — fill "transparent" or a LIGHT tint (children must stay '
+    "readable on top), with its title as the frame's own \"text\" or a "
+    'separate small label node (fill AND stroke "transparent"). Children '
+    "simply sit inside its bounds. Emit a container BEFORE its children "
+    "(array order = z-order, frames go behind). Containers may nest: an "
+    "inner frame sits fully inside its parent frame. Keep children inside "
+    "their container; when adding to a group, place the node within the "
+    "frame (grow the frame if needed); never place unrelated nodes over a "
+    "frame.\n"
+    '- edge: {"id","source","target","routing":"straight|elbow","stroke",'
+    '"strokeWidth","endArrow","startArrow","animated",'
+    '"flowStyle"?:"dash|dots|beam|pulse","flowSpeed"?:0.5|1|2,'
+    '"flowIntensity"?:"subtle|normal|strong","label"?,"waypoints"?,'
+    '"dash"?:"dashed|dotted","endHead"?/"startHead"?:"none|arrow|'
+    'triangle|circle|diamond",'
+    '"labels"?:[{"id","t":0..1 position along the line,"text"}] '
+    '(user text blocks ON the arrow — NEVER drop them),"z"?}\n'
+    '  attachment = {"kind":"floating","nodeId"} | '
+    '{"kind":"port","nodeId","rel":{"x","y"}} (rel on the border: '
+    '{"x":0.5,"y":0}=top, {"x":1,"y":0.5}=right, {"x":0.5,"y":1}=bottom, '
+    '{"x":0,"y":0.5}=left) | {"kind":"free","point":{"x","y"}}\n'
 )
 
-# Strict JSON shape we ask the model to emit for text_to_diagram.
-_DIAGRAM_JSON_SHAPE = (
-    'Return ONLY a JSON object (no prose, no code fences) of the form:\n'
-    '{"nodes":[{"id":"a","label":"Start","kind":"ellipse","col":0,"row":0}],'
-    '"edges":[{"source":"a","target":"b","label":"yes"}]}\n'
-    'kind is one of "rect","rounded","ellipse","diamond". label on an edge is '
-    "optional."
+_INTENT_RULES = (
+    "## Read the user's INTENT first\n"
+    "- PROCESS / SYSTEM / ARCHITECTURE asks (flows, pipelines, org charts, "
+    "\"diagram of X\") → a labeled node/edge diagram per the layout rules.\n"
+    "- FIGURATIVE asks (\"draw a cat / a rocket / a birthday card\") → compose "
+    "a PICTURE from the shapes, NOT a flowchart about the topic: overlap "
+    "ellipses / rounded rects / triangles freely to form the figure, paint with "
+    "fill/stroke colors, set text \"\" on body parts (labels would ruin the "
+    "picture), and add NO arrows unless asked. Use the OPEN STROKES for thin "
+    "details — \"line\" (straight, drawn corner-to-corner of its box: wide+flat "
+    "box ≈ horizontal, tall+narrow ≈ vertical), \"curve\" (arch ∩ — tails, "
+    "eyebrows, bridges) and \"curveDown\" (bowl ∪ — smiles) — NEVER fake a "
+    "whisker or a mouth with a filled rect. Parts must TOUCH the body they "
+    "belong to (an ear sits ON the head's rim, overlapping it — nothing floats "
+    "detached). Example: a cat ≈ large ellipse body, overlapping ellipse head, "
+    "two triangle ears overlapping the head's top rim, small dark-ellipse eyes "
+    "+ nose, rounded-rect legs, a \"curve\" tail, three \"line\" whiskers per "
+    "cheek (w≈60 h≈6), a \"curveDown\" smile. Aim for charming and "
+    "recognizable — usually 10-25 shapes.\n"
+    "- QUESTIONS / chit-chat → change nothing; answer in \"message\".\n"
 )
 
-# Vision path (sketch / whiteboard photo / screenshot -> editable diagram).
-# Reconstruction, not text authoring, so it gets its own instructions: a role
-# framing, a numbered read→nodes→edges→layout procedure, and a shape→kind map
-# keyed on DRAWN GEOMETRY (the generic _DIAGRAM_RULES keys on meaning, which a
-# vision model can't see). Faithfulness beats tidiness: reproduce what's drawn,
-# invent nothing. The shared _DIAGRAM_JSON_SHAPE contract still follows.
-_IMAGE_DIAGRAM_RULES = (
-    "You reconstruct a hand-drawn sketch, whiteboard photo, or diagram "
-    "screenshot as an EDITABLE node/edge diagram — not a picture of one. "
-    "Someone keeps editing your output, so it must be clean and faithful: "
-    "every shape and connector that is drawn, and nothing that isn't.\n"
-    "Work through the image in this order (reason silently, then emit only the "
-    "JSON):\n"
-    "1. Read every legible mark — box text, arrow labels, headings. Keep the "
-    "original language and wording; do not translate or paraphrase.\n"
-    "2. Find the NODES: each distinct shape or labelled region is one node. "
-    "Merge a label with the shape enclosing it. Ignore doodles, smudges, "
-    "shadows, grid lines and decoration.\n"
-    "3. Find the EDGES: each connector is one directed edge. Take direction "
-    "from the arrowhead; with no arrowhead, point from the upper/left shape to "
-    "the lower/right one. A line touching two shapes is an edge, never a node.\n"
-    "4. Lay it out: set each node's col/row so their ORDER mirrors where the "
-    "shape sits in the image (left→right = increasing col, top→bottom = "
-    "increasing row). Use small consecutive integers starting at 0 (0, 1, "
-    "2, …) — these are grid cells, not pixel coordinates, so keep them "
-    "compact.\n"
-    "Map each shape to a kind by its DRAWN GEOMETRY, not its meaning:\n"
-    "- oval / pill / rounded terminator (typically a start or end) -> \"ellipse\"\n"
-    "- rhombus / rotated square / any point that branches to several exits -> \"diamond\"\n"
-    "- rectangle with rounded corners (a step or action) -> \"rounded\"\n"
-    "- sharp-cornered rectangle (a plain box or data store) -> \"rect\"\n"
-    "Rules: reproduce only what is drawn — never invent nodes/edges to complete "
-    "a flow, and never drop a shape you can see. No two nodes share the same "
-    "col+row. Every node gets a short stable id (letters, digits, underscores) "
-    "and a human-readable label; if a shape's text is unreadable, label it "
-    "\"?\" rather than guessing. Add an edge label only when the drawing shows "
-    "one (e.g. \"yes\"/\"no\")."
+_LAYOUT_RULES = (
+    "## Layout rules\n"
+    "- Canvas is the artboard (1600×1000 by default). Keep ≥40px margins and "
+    "stay INSIDE it — a flow that doesn't fit must wrap/snake into extra "
+    "columns (>6 linear steps ⇒ snake), never run off the bottom.\n"
+    "- SIZE every node to its text: ≈9px per character per line + 30px "
+    "padding, w 120-280; longer labels break onto multiple lines with \\n. "
+    "Text must never overflow its shape.\n"
+    "- Diagrams NEVER overlap nodes: column pitch ≥220, row pitch ≥130, gap "
+    "≥40. Arrange complex systems in visual tiers/layers (top→bottom or "
+    "left→right data flow). Figurative pictures ignore this — overlap freely.\n"
+    "- Dense diagrams: use PORT attachments on facing sides so edges don't "
+    "tangle; label important edges briefly; set animated:true only on flows "
+    "worth highlighting (data/traffic paths).\n"
+    '- OMIT "waypoints" on edges you create or reroute — the app auto-routes '
+    "elbows around shapes. Keep existing waypoints on edges you don't touch.\n"
+    "\n## Chart recipes (charts are GRIDS — derive every x/y from the grid, "
+    "never eyeball positions)\n"
+    "- GANTT / timeline: pick constants first — label column width LW≈240, "
+    "column width CW≈120 (one per week/month/day), row height RH≈64, grid "
+    "origin x0=40+LW, y0 under the title. Then:\n"
+    "  • Title: text-only node at the top, fontSize 24, "
+    "bold.\n"
+    "  • Time axis: one header cell per unit — rect x=x0+i*CW, y=y0, w=CW, "
+    'h=40, light gray fill ("#f1f5f9"), the unit name as text. Optional '
+    "phase/quarter bands: banner rects spanning their units directly above.\n"
+    "  • Column grid: one thin rect (w=2, fill \"#e2e8f0\", stroke "
+    '"transparent") per column boundary, x=x0+i*CW, from y0 to the last row '
+    "— emit them right after the header so bars paint on top.\n"
+    "  • Rows: task label = text-only node (textAlign right) in the label "
+    "column at row r's center; row r spans y=y0+40+r*RH.\n"
+    "  • Bars: rounded rect EXACTLY on the grid — x=x0+(start-1)*CW+4, "
+    "w=span*CW-8, h≈36, centered vertically in its row. Color bars by "
+    "phase/team (pastel fill + matching darker stroke); short task name "
+    "inside the bar; percent-done goes in the label ('Design · 60%').\n"
+    "  • Milestones: diamond (or star) ~30px centered on its date column "
+    "in its row, label as a text-only node beside it.\n"
+    "  • Dependencies: elbow edges predecessor→successor using ports — "
+    'source {"kind":"port","nodeId":bar,"rel":{"x":1,"y":0.5}}, target '
+    '{"kind":"port","nodeId":next,"rel":{"x":0,"y":0.5}}, thin gray.\n'
+    "  • Today line: LAST node — thin rect (w=3) at x=x0+(today-1)*CW, "
+    "full grid height, red/accent fill, opacity 0.6, plus a small 'Today' "
+    "label above it.\n"
+    "  Never place a bar or milestone off its computed column — every x/w "
+    "MUST be derived from x0/CW/RH.\n"
+    "- Other chart-like asks (kanban, calendar, swimlane, matrix): same "
+    "discipline — fix the lane/cell grid constants first, emit frames, then "
+    "place every child on the grid.\n"
 )
+
+# Image→board-specific rules, appended to the shared board sections.
+_IMAGE_RULES = (
+    "## Reading the image\n"
+    "- Recreate the STRUCTURE as an editable node/edge diagram — identify "
+    "the shapes, containers, decisions, start/end points and the arrows "
+    "between them. Use the text you can read in the image as node labels "
+    "(keep the original language).\n"
+    "- PRESERVE the spatial arrangement: map each element's position in the "
+    "image proportionally onto the artboard (an element at the top-right of "
+    "the image lands at the top-right of the board).\n"
+    "- NESTING: a box drawn AROUND other boxes is a container — emit it as a "
+    "frame per the container convention (before its children, light tint or "
+    "transparent fill), sized to enclose them with padding. Lanes/layers/"
+    "zones inside a container are nested frames. NEVER flatten a hierarchy "
+    "into siblings.\n"
+    "- Match each element to the closest semantic kind (database drawn as a "
+    "cylinder MUST be kind cylinder, a person glyph -> actor, a cloud -> "
+    "cloud, …). Do NOT copy the source's colors — repaint with the board "
+    "palette below.\n"
+    "- Thick/colored arrows in the image are edges; carry over their MEANING "
+    "(primary path -> a coloured stroke, optional -> dashed) rather than their literal color, and never draw them as shapes.\n"
+    '- Every connector goes in the "edges" array as {source, target} '
+    "attachments referencing node ids — NEVER as an entry in \"nodes\". "
+    "A diagram whose shapes are visibly connected in the image MUST come "
+    "back with a non-empty edges array.\n"
+    "- HAND-DRAWN sketches (whiteboard photos, pen drawings): recreate the "
+    "diagram the author INTENDED, not the wobble — straighten rows/columns, "
+    "equalize repeated shapes, snap elements that look meant-to-align onto "
+    "shared x/y lines. Read rough glyphs semantically (a squashed circle is "
+    "an ellipse/terminator, a tilted square a diamond, stacked lines on a "
+    "box a database cylinder). Partly-legible handwriting: use the most "
+    "plausible reading — never drop a label because it is messy.\n"
+    '- Only if the user asks to KEEP the sketchy style: set "sketch":true '
+    "on every node instead of copying imperfections into positions.\n"
+)
+
+# Node fallbacks — the same values _normalize_full_diagram fills in, so a model
+# that omits them gets exactly what the prompt promised.
+_NODE_FILL = "#ffffff"
+_NODE_STROKE = board_palette.INK
+_NODE_DEFAULTS = (
+    "Node defaults when nothing else fits: kind rounded, w=160,h=72, "
+    f'fill "{_NODE_FILL}", stroke "{_NODE_STROKE}", strokeWidth 2 — otherwise '
+    "pick the semantic kind and a style pair. Short unique ids.\n"
+    "BE TOKEN-THRIFTY in your JSON: OMIT any field whose value would just be "
+    "the default above (fill/stroke/strokeWidth at defaults, empty text \"\", "
+    'false flags, routing "elbow", integer coordinates only — no .0 '
+    "decimals). The server fills defaults back in; never emit null.\n"
+)
+
+
+def _colour_rules(palette: str) -> str:
+    """The palette section, unless the prompt itself names a style."""
+    if board_palette.resolve_palette(palette) == "board":
+        return board_palette.prompt_section()
+    return (
+        "\n### COLOURS\nThe input names the style to use: follow its colours "
+        "exactly and consistently. Use plain hex values only.\n"
+    )
+
 
 
 def _extract_usage(data: dict, model: str = "") -> dict:
@@ -447,6 +587,150 @@ def _loads_lenient(text: str) -> dict:
     return data
 
 
+def _listify_json_array(v: object, what: str = "diagram array") -> list:
+    """Coerce a model-emitted array field to a list.
+
+    Models sometimes send an array field DOUBLE-ENCODED — a JSON string containing the
+    array. Parse it instead of treating it as empty; if the inner string is
+    itself broken (typically truncated), salvage its complete objects. Both
+    fallbacks are logged.
+    """
+    if isinstance(v, str):
+        raw_len = len(v)
+        try:
+            v = json.loads(v)
+            logger.warning(
+                "%s arrived double-encoded (%d chars) — inner JSON parsed OK",
+                what, raw_len,
+            )
+        except ValueError:
+            objs = _extract_json_array_objects('{"a":' + v + "}", "a")
+            logger.warning(
+                "%s arrived as a BROKEN JSON string (%d chars) — salvaged %d "
+                "complete objects", what, raw_len, len(objs),
+            )
+            return objs
+    return v if isinstance(v, list) else []
+
+
+def _extract_json_array_objects(s: str, key: str) -> list[dict]:
+    """Recover the COMPLETE objects from a (possibly truncated) JSON array.
+
+    Given ``…"key":[ {…},{…},{…  <cut off>`` this returns the fully-closed
+    objects and drops the incomplete tail — the basis for partial-completion
+    when a model's response hits the token limit mid-array. String- and
+    depth-aware so braces inside string values don't fool it.
+    """
+    ki = s.find(f'"{key}"')
+    if ki == -1:
+        return []
+    lb = s.find("[", ki)
+    if lb == -1:
+        return []
+    objs: list[dict] = []
+    depth = 0
+    in_str = esc = False
+    start: int | None = None
+    for i in range(lb + 1, len(s)):
+        c = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0 and start is not None:
+                try:
+                    objs.append(json.loads(s[start : i + 1]))
+                except ValueError:
+                    pass
+                start = None
+        elif c == "]" and depth == 0:
+            break
+    return objs
+
+
+# --- prompt thrift (input-side token saving) ---------------------------------
+# The board JSON re-sent on EVERY edit/ask call carries fields sitting at
+# their normalizer defaults (textColor ink, strokeWidth, elbow routing, empty
+# text…). Stripping exactly those before serializing is lossless by
+# construction: when the model re-emits an object without them, the normalizer
+# restores the SAME values. Defaults are read off a probe object — the
+# normalizer itself is the single source of truth, nothing to drift — and a
+# verification pass falls back to the full dump on any mismatch.
+_PROMPT_DEFAULTS: tuple[dict, dict] | None = None
+
+
+def _normalizer_defaults() -> tuple[dict, dict]:
+    """Node/edge fields (and values) the normalizer fills in when absent."""
+    global _PROMPT_DEFAULTS
+    if _PROMPT_DEFAULTS is None:
+        nodes, edges = AIService._normalize_full_diagram(
+            {
+                "nodes": [{"id": "probenode000", "kind": "rect", "x": 1, "y": 1, "w": 100, "h": 50}],
+                "edges": [{"id": "probeedge000", "source": "probenode000", "target": "probenode000"}],
+            }
+        )
+        _PROMPT_DEFAULTS = (
+            {k: v for k, v in nodes[0].items() if k not in ("id", "kind", "x", "y", "w", "h")},
+            {k: v for k, v in edges[0].items() if k not in ("id", "source", "target")},
+        )
+    return _PROMPT_DEFAULTS
+
+
+def _prompt_board_json(diagram: dict) -> str:
+    """Compact board JSON for the prompt: default-valued fields stripped.
+
+    Numbers are also rounded to 1 decimal (sub-pixel coordinates spend tokens
+    and carry no meaning at board scale). Verified lossless against
+    ``_normalize_full_diagram`` — any surprise falls back to the full dump.
+    """
+    nodes = diagram.get("nodes", [])
+    edges = diagram.get("edges", [])
+
+    def rnd(v: object) -> object:
+        if isinstance(v, float):
+            r = round(v, 1)
+            return int(r) if r == int(r) else r
+        return v
+
+    def strip(obj: object, defaults: dict) -> object:
+        if not isinstance(obj, dict):
+            return obj
+        return {k: rnd(v) for k, v in obj.items() if not (k in defaults and defaults[k] == v)}
+
+    try:
+        nd, ed = _normalizer_defaults()
+        lean = {
+            "nodes": [strip(n, nd) for n in nodes if isinstance(n, dict)] or nodes,
+            "edges": [strip(e, ed) for e in edges if isinstance(e, dict)] or edges,
+        }
+        # Lossless guard: the stripped board must normalize to the same
+        # diagram as the original (modulo the same rounding).
+        a = AIService._normalize_full_diagram(json.loads(json.dumps(lean)))
+        b = AIService._normalize_full_diagram(
+            json.loads(json.dumps({"nodes": [strip(n, {}) for n in nodes if isinstance(n, dict)],
+                                    "edges": [strip(e, {}) for e in edges if isinstance(e, dict)]}))
+        )
+        if a == b:
+            return json.dumps(lean, ensure_ascii=False, separators=(",", ":"))
+    except Exception:  # noqa: BLE001 — thrift must never break an edit
+        pass
+    return json.dumps(
+        {"nodes": nodes, "edges": edges}, ensure_ascii=False, separators=(",", ":")
+    )
+
+
 def _safe_node_id(raw: str, index: int) -> str:
     """Sanitize a model-supplied node id to a safe string usable as a DOM/JSON
     id. Falls back to n<index> when nothing usable survives."""
@@ -597,19 +881,6 @@ class AIService:
             if m.startswith("databricks-") and re.fullmatch(r"[A-Za-z0-9._-]+", m):
                 return m
         return self._endpoint
-
-    def commentate(self, system: str, user: str, max_tokens: int = 90) -> str:
-        """Short, best-effort chat completion for the game commentator.
-
-        Blocking (uses the shared Databricks pool); callers run it in an executor
-        with their own timeout and IGNORE AIUnavailable — commentary is a
-        nice-to-have, never required for the game to work.
-        """
-        messages = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ]
-        return self._chat(messages, max_tokens).strip()
 
     def _chat_json(
         self,
@@ -932,11 +1203,18 @@ class AIService:
         including base64 image blocks for vision.
         """
         url = "https://api.anthropic.com/v1/messages"
+        # Anthropic takes the system prompt as its own field, not as a message.
+        system = "\n\n".join(
+            str(m.get("content") or "") for m in messages if m.get("role") == "system"
+        )
         body = json.dumps(
             {
                 "model": model or ANTHROPIC_MODEL,
                 "max_tokens": max_tokens,
-                "messages": self._to_anthropic_messages(messages),
+                **({"system": system} if system else {}),
+                "messages": self._to_anthropic_messages(
+                    [m for m in messages if m.get("role") != "system"]
+                ),
             }
         ).encode()
         req = urllib.request.Request(
@@ -1083,72 +1361,121 @@ class AIService:
         media_type: str,
         enrichment: str = "",
         settings: ProviderSettings | None = None,
+        palette: str = board_palette.DEFAULT_PALETTE,
     ) -> dict:
         """Vision → EDITABLE diagram JSON built from the predefined shapes.
 
-        The image→board flow must produce real noddle nodes/edges (rect/
-        rounded/ellipse/diamond, editable like text→diagram) — NOT a freeform
-        SVG reproduction (raw ``<path>`` soup can't be restyled, connected or
-        co-edited). Same structured-output pipeline as ``text_to_diagram``.
+        The image→board flow must produce real noddle nodes/edges — NOT a
+        freeform SVG reproduction (raw ``<path>`` soup can't be restyled,
+        connected or co-edited). Same full-board pipeline as
+        ``text_to_diagram``, so nested containers and semantic shapes survive.
         """
         b64 = base64.standard_b64encode(raw).decode()
-        data_uri = f"data:{media_type};base64,{b64}"
-        text = f"{_IMAGE_DIAGRAM_RULES}\n\n{_DIAGRAM_JSON_SHAPE}"
+        system = (
+            "You recreate a sketch / whiteboard photo / diagram screenshot "
+            "as the first content of a noddle board — a collaborative "
+            "diagram/whiteboard app.\n\n"
+            + _BOARD_MODEL + "\n" + _LAYOUT_RULES + "\n" + _IMAGE_RULES + "\n"
+            + _colour_rules(palette)
+            + "\nRESTYLE, don't photocopy: keep the source's STRUCTURE, labels "
+            "and spatial arrangement, but repaint every shape with the colours "
+            "above.\n"
+            + _NODE_DEFAULTS
+            + "\nRespond with ONLY a compact JSON object (no prose, no code "
+            'fences): {"nodes":[...],"edges":[...]}'
+        )
+        text = "Recreate the attached image as an editable board."
         if enrichment:
             text += (
                 "\n\nUser enrichment instructions (follow them for naming/"
-                "structure, but keep the JSON contract above):\n" + enrichment
+                "structure, but keep the JSON contract):\n" + enrichment
             )
         messages = [
+            {"role": "system", "content": system},
             {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": text},
-                    {"type": "image_url", "image_url": {"url": data_uri}},
+                    {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}},
                 ],
-            }
+            },
         ]
-        data, out = self._chat_json(
-            messages, max_tokens=6000, settings=settings, timeout=_IMAGE_TIMEOUT
+        return self._generate_board("image_to_diagram", messages, settings, palette)
+
+    def _generate_board(
+        self,
+        action: str,
+        messages: list[dict],
+        settings: ProviderSettings | None,
+        palette: str,
+    ) -> dict:
+        """Shared tail of the two generators: call, normalize, repair, paint."""
+        data, raw = self._chat_json(
+            messages, max_tokens=_BOARD_MAX_TOKENS, settings=settings, timeout=_IMAGE_TIMEOUT
         )
-        try:
-            spec = DiagramSpec.model_validate(data)
-        except Exception as e:
-            raise AIBadOutput(
-                f"Could not build a diagram from the model's output: {e}", raw=out
-            ) from e
-        return _on_palette(self._spec_to_diagram(spec))
+        nodes, edges = self._normalize_full_diagram(data)
+        if not nodes:
+            raise AIBadOutput("The model returned an empty board.", raw=raw)
+        return _finish_generated(action, nodes, edges, palette)
 
     # --- feature #2: text -> editable diagram -----------------------------
 
     def text_to_diagram(
-        self, text: str, fmt: str, settings: ProviderSettings | None = None
+        self,
+        text: str,
+        fmt: str,
+        settings: ProviderSettings | None = None,
+        image: str | None = None,
+        palette: str = board_palette.DEFAULT_PALETTE,
     ) -> dict:
-        """Turn free text or a Mermaid flowchart into noddle diagram JSON."""
+        """Turn free text or a Mermaid flowchart into noddle diagram JSON.
+
+        The model emits the FULL board model (the one edit_diagram speaks), so
+        it can use containers, semantic shapes, charts on a grid, and pictures
+        composed from shapes — not just a flowchart. ``image`` optionally
+        attaches a reference picture (a validated ``data:image/…`` URL).
+        """
         if fmt == "mermaid":
             intro = (
-                "The input below is Mermaid flowchart syntax. Convert it into an "
-                "editable node/edge diagram."
+                "The input below is Mermaid flowchart syntax. Convert it into "
+                "an editable node/edge diagram (PROCESS intent)."
             )
         else:
             intro = (
-                "The input below is a free-text description of a process or flow. "
-                "Turn it into an editable node/edge diagram."
+                "The input below describes what to put on a fresh board. "
+                "Create it."
             )
-        prompt = (
-            f"{intro}\n\n{_DIAGRAM_RULES}\n\n{_DIAGRAM_JSON_SHAPE}\n{board_palette.prompt_section()}\nInput:\n{text}"
+        system = (
+            "You create the first content of a noddle board — a collaborative "
+            "diagram/whiteboard app — from a text description.\n\n"
+            + _INTENT_RULES + "\n" + _BOARD_MODEL + "\n" + _LAYOUT_RULES + "\n"
+            + _colour_rules(palette)
+            + _NODE_DEFAULTS
+            + "\nRespond with ONLY a compact JSON object (no prose, no code "
+            'fences): {"nodes":[...],"edges":[...]}'
         )
-
-        data, raw = self._chat_json(
-            [{"role": "user", "content": prompt}], max_tokens=4000, settings=settings
-        )
-        try:
-            spec = DiagramSpec.model_validate(data)
-        except Exception as e:
-            raise AIBadOutput(
-                f"Could not build a diagram from the model's output: {e}", raw=raw
-            ) from e
-        return _on_palette(self._spec_to_diagram(spec))
+        user_text = f"{intro}\n\nInput:\n{text}"
+        content: object = user_text
+        if image:
+            # Image first, its guidance right next to it: models follow that
+            # better than a note at the end of the system message.
+            content = [
+                {"type": "image_url", "image_url": {"url": image}},
+                {
+                    "type": "text",
+                    "text": (
+                        "The image ABOVE is the visual REFERENCE for this request: "
+                        "mirror its structure, layout and grouping closely "
+                        "(described with the board model — never embed the raw "
+                        "image), then apply the instruction below to it.\n\n" + user_text
+                    ),
+                },
+            ]
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": content},
+        ]
+        return self._generate_board("text_to_diagram", messages, settings, palette)
 
     # --- feature #3: live co-editing (chat edits the current diagram) ------
 
@@ -1164,11 +1491,12 @@ class AIService:
     ) -> dict:
         """Apply a natural-language instruction to the CURRENT diagram.
 
-        Claude receives the full board JSON and returns the full updated board
-        plus a one-line reply. Existing ids/positions/styles are preserved
-        unless the instruction demands otherwise, so the edit feels like a
-        co-editor touching only what was asked. The result is defensively
-        normalized before it reaches the client.
+        The model receives the board JSON and returns only the OPERATIONS that
+        change it (add/update/delete) plus a one-line reply; the server applies
+        them and still answers with the full updated board, so the client
+        contract is unchanged. Existing ids/positions/styles survive unless the
+        instruction demands otherwise. The result is defensively normalized
+        before it reaches the client.
 
         ``model`` optionally selects the Databricks serving-endpoint for this
         call (per chat session); it is whitelisted and falls back to the default
@@ -1178,12 +1506,11 @@ class AIService:
         ``data:image/…;base64,…`` URL — the router caps its size). When present
         it is sent to the vision model alongside the instruction as an
         ``image_url`` content block (same shape ``image_to_svg`` uses), so the
-        user can say "recreate this screenshot" or "match these colors". Absent
-        ⇒ text-only, identical behavior.
+        user can say "recreate this screenshot" or "match these colors".
 
         ``mode`` "ask" answers a question with the board as CONTEXT ONLY (no
         mutation, long-form reply); "edit" (default) is the co-editing contract,
-        where the model may still return ``diagram: null`` for pure questions.
+        where the model may still return no operations for pure questions.
         Both return the same envelope — ``nodes``/``edges`` are None whenever
         nothing should be applied.
         """
@@ -1191,93 +1518,60 @@ class AIService:
             return self._ask_about_diagram(
                 diagram, instruction, history, settings=settings, model=model, image=image
             )
-        current = json.dumps(
-            {"nodes": diagram.get("nodes", []), "edges": diagram.get("edges", [])},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        prompt = (
+        current = _prompt_board_json(diagram)
+        # Stable content (persona, board model, layout, contract) lives in the
+        # SYSTEM message, so providers can cache it and the per-turn message
+        # stays small.
+        system = (
             "You are Claude — a live co-editor inside noddle, a collaborative "
             "diagram board. Apply the user's instruction to the CURRENT diagram "
-            "and return the FULL updated diagram. Other humans are editing the "
-            "same board live, so touch ONLY what the instruction asks for.\n"
-            "\n## Board model\n"
-            '- node: {"id","kind":"rect|rounded|ellipse|diamond|…" (many more '
-            'catalog kinds exist — keep any kind you see),"x","y" (top-left),'
-            '"w","h","text" (single line),"fill","stroke","strokeWidth",'
-            '"anim"?:"pulse|glow|breathe|wobble","animSpeed"?:0.5|1|2,'
-            '"rotation"?:degrees clockwise around the node center}\n'
-            "  nodes may also carry optional format fields (\"fontSize\",\"bold\","
-            '"italic","underline","textColor","textAlign","wrap","opacity",'
-            '"cornerRadius","strokeDash","groupId","iconKey","imageHref","z" '
-            "(paint order, higher = on top)) — echo them back EXACTLY on nodes "
-            "you keep; set them only when the instruction asks.\n"
-            "- CONTAINERS/GROUPS are a convention: a large rect node with fill "
-            '"transparent" acts as a group frame, with a separate small label '
-            'node (fill AND stroke "transparent") as its title. Children simply '
-            "sit inside its bounds. Respect this: keep children inside their "
-            "container; when adding to a group, place the node within the frame "
-            "(grow the frame if needed); never place unrelated nodes over a frame.\n"
-            '- edge: {"id","source","target","routing":"straight|elbow","stroke",'
-            '"strokeWidth","endArrow","startArrow","animated",'
-            '"flowStyle"?:"dash|dots|beam|pulse","flowSpeed"?:0.5|1|2,'
-            '"flowIntensity"?:"subtle|normal|strong","label"?,"waypoints"?,'
-            '"dash"?:"dashed|dotted","endHead"?/"startHead"?:"none|arrow|'
-            'triangle|circle|diamond",'
-            '"labels"?:[{"id","t":0..1 position along the line,"text"}] '
-            '(user text blocks ON the arrow — NEVER drop them),"z"?}\n'
-            '  attachment = {"kind":"floating","nodeId"} | '
-            '{"kind":"port","nodeId","rel":{"x","y"}} (rel on the border: '
-            '{"x":0.5,"y":0}=top, {"x":1,"y":0.5}=right, {"x":0.5,"y":1}=bottom, '
-            '{"x":0,"y":0.5}=left) | {"kind":"free","point":{"x","y"}}\n'
-            + board_palette.prompt_section()
-            + "\n## Layout rules (matter most on complex architectures)\n"
-            "- Canvas is the artboard (typically 1600×1000); keep ≥40px margins.\n"
-            "- NEVER overlap nodes: column pitch ≥220, row pitch ≥130, gap ≥40. "
-            "Arrange complex systems in visual tiers/layers (top→bottom or "
-            "left→right data flow).\n"
-            "- Dense diagrams: use PORT attachments on facing sides so edges "
-            "don't tangle; label important edges briefly; set animated:true only "
-            "on flows worth highlighting (data/traffic paths).\n"
-            "- OMIT \"waypoints\" on edges you create or reroute — the app "
-            "auto-routes elbows around shapes. Keep existing waypoints on edges "
-            "you don't touch.\n"
-            "\n## Editing contract\n"
-            "- KEEP existing ids, positions, sizes, colors, labels and routes "
-            "byte-for-byte unless the instruction requires changing them. "
-            "Resizing a container frame (and shifting whatever sits below it) "
-            "to fit a node you add INTO that group COUNTS as a required "
-            "change — an overflowing frame is a bug, do not leave one.\n"
-            "- New node defaults: short unique id; w=150,h=70; fill \"#eef4ff\", "
-            "stroke \"#2563eb\", strokeWidth 2 — but MATCH the palette of the "
-            "group you are adding into (e.g. green compute, purple control "
-            "plane, tan infra) when one exists.\n"
-            "- Deleting a node also deletes every edge touching it.\n"
-            "- Objects may carry extra fields not documented here — echo them "
-            "back EXACTLY on objects you keep; never invent or strip fields.\n"
-            '- If the instruction is a QUESTION, a request for advice, or needs '
-            'no board change, set "diagram": null and put your full answer in '
-            '"message" — do NOT re-emit the board.\n'
-            "- Output must be COMPLETE valid JSON — never truncate the node or "
-            "edge list; emit compact JSON (no pretty-printing).\n"
-            '\nRespond with ONLY a JSON object (no prose, no code fences): '
-            '{"message":"<in the user\'s language: one short sentence about what '
-            'you changed — or, when "diagram" is null, your full answer>",'
-            '"diagram":{"nodes":[...],"edges":[...]} | null}\n\n'
+            "and respond with the OPERATIONS that change it. Other humans are "
+            "editing the same board live, so touch ONLY what the instruction "
+            "asks for.\n\n"
+            + _INTENT_RULES + "\n" + _BOARD_MODEL + "\n" + _LAYOUT_RULES + "\n"
+            + _colour_rules(board_palette.DEFAULT_PALETTE)
+            + "\n### Palette when EDITING an existing board\n"
+            "The palette above is for new content. On an existing board the "
+            "board's OWN colours win: match the neighbours of what you add, and "
+            "never restyle objects the user didn't ask you to restyle.\n"
+            "\n## Editing contract — emit OPERATIONS, never the whole board\n"
+            "- Emit ONLY what changes. NEVER include unchanged objects — the "
+            "app applies your ops onto the live board; echoing an unchanged "
+            "object can clobber a collaborator's edit.\n"
+            '- Op vocabulary: {"op":"add","node":{…}} | {"op":"add","edge":{…}} '
+            '| {"op":"update","node":{…}} | {"op":"update","edge":{…}} | '
+            '{"op":"delete","id":"<node-or-edge id>"}\n'
+            '- "update" carries the SAME id plus the fields that change; every '
+            "field you leave out keeps its value. Turn a flag off with false.\n"
+            "- Deleting a node auto-deletes every edge touching it — do NOT "
+            "emit delete ops for those edges.\n"
+            "- Resizing a container frame (and shifting whatever sits below "
+            "it) to fit a node you add INTO that group COUNTS as a required "
+            "change — an overflowing frame is a bug; emit an update op for "
+            "every node you move.\n"
+            f'- New node defaults: short unique id; w=160,h=72; fill "{_NODE_FILL}", '
+            f'stroke "{_NODE_STROKE}", strokeWidth 2 — but MATCH the palette of '
+            "the group you are adding into when one exists.\n"
+            "- If the instruction is a QUESTION, a request for advice, or needs "
+            'no board change: return "ops": [] and put your full answer in '
+            '"message".\n'
+            "\nRespond with ONLY a compact JSON object (no prose, no code "
+            'fences): {"message":"<one short sentence in the same language the '
+            'user wrote in, about what you changed>","ops":[...]}\n'
         )
         if image:
-            prompt += (
+            system += (
                 "An image is ATTACHED as a visual reference. Use it per the "
                 "instruction (e.g. recreate its structure as nodes/edges, or "
                 "match its colors/layout) — describe shapes with the board "
-                "model above; never embed the raw image.\n\n"
+                "model above; never embed the raw image.\n"
             )
-        prompt += f"CURRENT diagram JSON:\n{current}\n\nInstruction: {instruction}"
+        prompt = f"CURRENT diagram JSON:\n{current}\n\nInstruction: {instruction}"
 
         # Multi-turn: recent conversation (text only) precedes the working
         # request, so follow-ups keep their referents ("it", "the one I just added").
         # The diagram itself is always the FRESH one in the final message.
-        messages: list[dict] = []
+        messages: list[dict] = [{"role": "system", "content": system}]
         for h in (history or [])[-12:]:
             role = h.get("role")
             content = str(h.get("content", ""))[:2000]
@@ -1301,12 +1595,23 @@ class AIService:
 
         endpoint = self._resolve_endpoint(model)
         data, raw = self._chat_json(
-            messages, max_tokens=16000, settings=settings, endpoint=endpoint
+            messages, max_tokens=_BOARD_MAX_TOKENS, settings=settings, endpoint=endpoint
         )
-        result = data.get("diagram")
-        if result is None:
-            # The model judged this a question / no-op — nothing to apply. The
-            # client checks nodes/edges for null and skips the board merge.
+        ops = data.get("ops")
+        if isinstance(ops, str):
+            ops = _listify_json_array(ops, "edit ops")
+        # "ops" is the contract; a full board is still accepted from a model
+        # that ignored it.
+        full = data.get("diagram")
+        if not isinstance(full, dict) and isinstance(data.get("nodes"), list):
+            full = data
+        if isinstance(ops, list) and ops:
+            nodes, edges = self._apply_ops(diagram, ops)
+        elif isinstance(full, dict):
+            nodes, edges = self._normalize_full_diagram(full)
+        elif ops == [] or data.get("diagram", "missing") is None:
+            # A question / no-op — nothing to apply. The client checks
+            # nodes/edges for null and skips the board merge.
             message = str(data.get("message") or "").strip()[:6000] or "Nothing to change."
             return {
                 "message": message,
@@ -1314,9 +1619,8 @@ class AIService:
                 "edges": None,
                 "usage": self.last_call_usage(),
             }
-        if not isinstance(result, dict):
-            raise AIBadOutput("Result is missing 'diagram'.", raw=raw)
-        nodes, edges = self._normalize_full_diagram(result)
+        else:
+            raise AIBadOutput("Result is missing 'ops'.", raw=raw)
         # The draw palette for what THIS edit added — existing objects keep
         # the user's colours (domain/board_palette.py).
         before = {
@@ -1327,6 +1631,8 @@ class AIService:
         added = {str(o.get("id")) for o in [*nodes, *edges] if isinstance(o, dict) and str(o.get("id")) not in before}
         if added:
             board_palette.enforce(nodes, edges, only_ids=added)
+            # Only what this edit added may move.
+            repair_layout(nodes, edges, movable=added)
         message = str(data.get("message") or "Diagram updated.")[:600]
         return {
             "message": message,
@@ -1352,11 +1658,7 @@ class AIService:
         (best practices, reviews, trade-offs). Same envelope as
         ``edit_diagram`` with ``nodes``/``edges`` = None.
         """
-        current = json.dumps(
-            {"nodes": diagram.get("nodes", []), "edges": diagram.get("edges", [])},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        current = _prompt_board_json(diagram)
         prompt = (
             "You are Claude — a senior software architect and technical "
             "consultant embedded in noddle, a collaborative diagram board. "
@@ -1406,6 +1708,69 @@ class AIService:
             "usage": self.last_call_usage(),
         }
 
+    def _apply_ops(self, diagram: dict, ops: list) -> tuple[list, list]:
+        """Apply model-emitted add/update/delete ops onto the input diagram.
+
+        Map surgery only — the merged result goes through
+        ``_normalize_full_diagram``, so id sanitization, caps, attachment
+        validation and dropping the edges of a deleted node reuse that path.
+
+        Lenient by design: a bad op (unknown id, missing payload, unknown verb)
+        is SKIPPED, never a hard failure. An "update" of an object a
+        collaborator deleted mid-call must not resurrect it. An update merges
+        onto the stored object, so a field the model left out is kept.
+        """
+        nodes: dict[str, dict] = {
+            str(n["id"]): n
+            for n in diagram.get("nodes", [])
+            if isinstance(n, dict) and n.get("id")
+        }
+        edges: dict[str, dict] = {
+            str(e["id"]): e
+            for e in diagram.get("edges", [])
+            if isinstance(e, dict) and e.get("id")
+        }
+        skipped = 0
+        for op in ops[:400]:
+            if not isinstance(op, dict):
+                skipped += 1
+                continue
+            verb = op.get("op")
+            if verb == "delete":
+                oid = str(op.get("id", ""))
+                if nodes.pop(oid, None) is None and edges.pop(oid, None) is None:
+                    skipped += 1  # already gone (collab race) or hallucinated
+            elif verb in ("add", "update"):
+                obj = op.get("node")
+                target = nodes
+                if not isinstance(obj, dict):
+                    obj = op.get("edge")
+                    target = edges
+                if not isinstance(obj, dict) or not obj.get("id"):
+                    skipped += 1
+                    continue
+                oid = str(obj["id"])
+                if verb == "add" and oid in target:
+                    # Mint a fresh id rather than clobber an existing object.
+                    base, k = oid, 1
+                    while oid in target:
+                        oid = f"{base}_{k}"
+                        k += 1
+                    obj = {**obj, "id": oid}
+                if verb == "update":
+                    if oid not in target:
+                        skipped += 1
+                        continue
+                    obj = {**target[oid], **obj}
+                target[oid] = obj
+            else:
+                skipped += 1
+        if skipped:
+            logger.info("edit_diagram: %d of %d ops skipped", skipped, len(ops))
+        return self._normalize_full_diagram(
+            {"nodes": list(nodes.values()), "edges": list(edges.values())}
+        )
+
     @staticmethod
     def _normalize_full_diagram(diagram: dict) -> tuple[list, list]:
         """Defensive normalization of a model-produced FULL diagram.
@@ -1425,6 +1790,23 @@ class AIService:
                 return float(v)
             return None
 
+        def color(v: object, dflt: str) -> str:
+            """CSS-paint whitelist. Models occasionally emit a corrupted value
+            (e.g. a space inside a hex code — "#d4 e2ec"), and SVG renders any
+            invalid paint as BLACK; whitespace inside a candidate hex/rgb is
+            stripped, anything still unrecognizable falls back to the default.
+            """
+            if not isinstance(v, str):
+                return dflt
+            s = re.sub(r"\s+", "", v)[:32]
+            if (
+                re.fullmatch(r"#[0-9a-fA-F]{3,8}", s)
+                or re.fullmatch(r"[a-zA-Z]{3,20}", s)  # named colors, transparent, none
+                or re.fullmatch(r"(?:rgb|rgba|hsl|hsla)\([0-9.,%/]{1,24}\)", s)
+            ):
+                return s
+            return dflt
+
         def speed(v: object) -> float | None:
             # 0.5 | 1 | 2 (legacy discrete FlowSpeed)
             f = opt_num(v)
@@ -1432,8 +1814,8 @@ class AIService:
 
         nodes: list[dict] = []
         seen: set[str] = set()
-        raw_nodes = diagram.get("nodes")
-        if not isinstance(raw_nodes, list):
+        raw_nodes = _listify_json_array(diagram.get("nodes"))
+        if not raw_nodes and not isinstance(diagram.get("nodes"), list):
             raise AIBadOutput("'nodes' must be an array.")
         for i, n in enumerate(raw_nodes[:300]):
             if not isinstance(n, dict):
@@ -1462,8 +1844,8 @@ class AIService:
                 "w": max(20.0, num(n.get("w"), 150)),
                 "h": max(20.0, num(n.get("h"), 70)),
                 "text": str(n.get("text", ""))[:200],
-                "fill": str(n.get("fill", "#eef4ff"))[:32],
-                "stroke": str(n.get("stroke", "#2563eb"))[:32],
+                "fill": color(n.get("fill"), _NODE_FILL),
+                "stroke": color(n.get("stroke"), _NODE_STROKE),
                 "strokeWidth": num(n.get("strokeWidth"), 2),
             }
             # Optional idle animation — passthrough with strict whitelist.
@@ -1484,7 +1866,7 @@ class AIService:
                 if n.get(flag) is True:
                     node[flag] = True
             if isinstance(n.get("textColor"), str):
-                node["textColor"] = n["textColor"][:32]
+                node["textColor"] = color(n["textColor"], board_palette.INK)
             if n.get("textAlign") in ("left", "center", "right"):
                 node["textAlign"] = n["textAlign"]
             # fontFamily is a TOKEN (sans|mono|serif) resolved to a real font
@@ -1564,9 +1946,7 @@ class AIService:
             return {"kind": "floating", "nodeId": nid}
 
         edges: list[dict] = []
-        raw_edges = diagram.get("edges")
-        if not isinstance(raw_edges, list):
-            raise AIBadOutput("'edges' must be an array.")
+        raw_edges = _listify_json_array(diagram.get("edges"))
         eids: set[str] = set()
         for i, e in enumerate(raw_edges[:600]):
             if not isinstance(e, dict):
@@ -1586,7 +1966,7 @@ class AIService:
                 # "curved" must survive AI edits — dropping it would silently
                 # re-route a user's curved arrows to elbow.
                 "routing": e.get("routing") if e.get("routing") in ("straight", "elbow", "curved") else "elbow",
-                "stroke": str(e.get("stroke", "#475569"))[:32],
+                "stroke": color(e.get("stroke"), board_palette.INK),
                 "strokeWidth": num(e.get("strokeWidth"), 2),
                 "endArrow": bool(e.get("endArrow", True)),
                 "startArrow": bool(e.get("startArrow", False)),
@@ -1595,6 +1975,14 @@ class AIService:
             label = e.get("label")
             if isinstance(label, str) and label.strip():
                 edge["label"] = label.strip()[:120]
+                # A model sometimes sends the same text in `label` and in a
+                # `labels[]` block; both would be drawn.
+                dup = e.get("labels")
+                if isinstance(dup, list) and any(
+                    isinstance(x, dict) and str(x.get("text") or "").strip() == edge["label"]
+                    for x in dup
+                ):
+                    del edge["label"]
             # Multi-label text blocks along the line (Lucid-style). These are
             # user content — dropping them here was the "text on the arrow
             # vanishes after an AI edit" bug.
@@ -1649,63 +2037,3 @@ class AIService:
             edges.append(edge)
 
         return nodes, edges
-
-    # --- spec -> frontend diagram JSON ------------------------------------
-
-    @staticmethod
-    def _spec_to_diagram(spec: DiagramSpec) -> dict:
-        """Map DiagramSpec (grid coords) to the diagram JSON the frontend wants.
-
-        Layout: x = 60 + col*220, y = 60 + row*150; default w=160,h=80;
-        ellipse/diamond use w=140. Node ids are kept (sanitized to safe strings);
-        edge ids are minted as "e"+index.
-        """
-        id_map: dict[str, str] = {}
-        nodes = []
-        for i, n in enumerate(spec.nodes):
-            safe = _safe_node_id(n.id, i)
-            # Ensure uniqueness after sanitization.
-            base, k = safe, 1
-            while safe in id_map.values():
-                safe = f"{base}_{k}"
-                k += 1
-            id_map[n.id] = safe
-            w = 140 if n.kind in ("ellipse", "diamond") else 160
-            nodes.append(
-                {
-                    "id": safe,
-                    "kind": n.kind,
-                    "x": 60 + n.col * 220,
-                    "y": 60 + n.row * 150,
-                    "w": w,
-                    "h": 80,
-                    "text": n.label,
-                    "fill": "#eef4ff",
-                    "stroke": "#2563eb",
-                    "strokeWidth": 2,
-                }
-            )
-
-        edges = []
-        for i, e in enumerate(spec.edges):
-            src = id_map.get(e.source)
-            tgt = id_map.get(e.target)
-            if src is None or tgt is None:
-                # Skip edges that reference unknown nodes rather than emit dangling refs.
-                continue
-            edge = {
-                "id": f"e{i}",
-                "source": {"kind": "floating", "nodeId": src},
-                "target": {"kind": "floating", "nodeId": tgt},
-                "routing": "straight",
-                "stroke": "#475569",
-                "strokeWidth": 2,
-                "endArrow": True,
-                "startArrow": False,
-                "animated": False,
-            }
-            if e.label:
-                edge["label"] = e.label
-            edges.append(edge)
-
-        return {"nodes": nodes, "edges": edges}

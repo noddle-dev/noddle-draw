@@ -58,6 +58,12 @@ class DiagramBody(BaseModel):
 
     text: str
     format: Literal["text", "mermaid"] = "text"
+    # Optional reference image (data:image/(png|jpeg|webp);base64), checked by
+    # validate_chat_image in the router — the same rules as the chat attach.
+    image: str | None = None
+    # Colour rules: "board" (the editor's draw palette, default) | "free" (the
+    # prompt's own colours decide). Anything else ⇒ "board".
+    palette: str = "board"
 
 
 class EditDiagramBody(BaseModel):
