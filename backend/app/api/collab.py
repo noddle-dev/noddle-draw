@@ -23,6 +23,11 @@ publish into the same room. For the same field the last arriving write wins:
                     # late joiners never resurrect deleted objects.
     {"t": "meta",   "name": str}                     # live board-name sync
     {"t": "cursor", "x": float, "y": float, "pageId"?: str}  # content coords
+    {"t": "follow", "target": int | null}            # start/stop following
+    {"t": "view",   "pageId", "x", "y", "w", "h"}    # visible content rect
+    {"t": "react",  "kind": str, "x", "y", "pageId"}  # ephemeral reaction
+    {"t": "ink",    "pageId", "nodeIds", "edgeIds"}   # edit-gated: AI just
+                                                      # touched these
   server → clients
     {"t": "init",     "diagram": {"nodes", "edges"} | null, "pages": [...],
                       "pageId", "you": int, "may_edit": bool}
@@ -40,6 +45,16 @@ publish into the same room. For the same field the last arriving write wins:
     {"t": "comments", "comments": [...]}  # full-state LWW, pushed by the
                                           # comments REST handlers after every
                                           # mutation (see push_to_room)
+    {"t": "follow",   "id", "target"}     # a peer (un)followed someone
+    {"t": "view",     "id", "pageId", "x", "y", "w", "h"}
+    {"t": "react",    "id", "kind", "x", "y", "pageId", "name", "color"}
+    {"t": "ink",      "id", "pageId", "nodeIds", "edgeIds"}
+
+follow/view/react/ink are relayed to the others and never stored; clients
+ignore a ``t`` they don't know. Every frame type is rate-limited per
+connection (token bucket, excess frames are dropped). The link policy is
+re-checked every ``ACL_TTL`` seconds, so a board switched to view-only stops
+taking edits, and a deleted board disconnects, without a reconnect.
 
 Close codes: 4404 unknown/malformed doc id · 4403 legacy private board,
 or a page of another site ·
@@ -56,7 +71,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import re
+import time
 from dataclasses import dataclass, field
 from itertools import count
 from urllib.parse import urlsplit
@@ -72,6 +89,73 @@ from app.services.documents import DocumentNotFound, InvalidDiagram
 router = APIRouter()
 
 _MAX_MSG_BYTES = 1_200_000  # diagram cap (1MB) + envelope headroom
+_MAX_REF = 128  # page / object id length cap on relayed frames
+_MAX_INK_IDS = 400
+_COORD_CAP = 1e7
+ACL_TTL = 10.0  # seconds between ACL re-checks on a live socket
+
+# Ephemeral reactions: a FIXED list (the client draws each as a doodle icon).
+REACTIONS = ("heart", "star", "laugh", "idea", "fire", "check", "question", "wow")
+
+# Per-connection token buckets: (burst capacity, refill per second). A frame
+# over budget is dropped silently — the sender's own UI already throttles, so
+# only a misbehaving client ever hits these.
+RATE_LIMITS: dict[str, tuple[float, float]] = {
+    "state": (40, 20),
+    "cursor": (60, 40),
+    "view": (30, 15),
+    "react": (8, 2),
+    "follow": (10, 2),
+    "ink": (6, 2),
+    "meta": (10, 2),
+    "hello": (5, 0.5),
+}
+
+
+class _Buckets:
+    """Token buckets keyed by frame type for ONE connection."""
+
+    def __init__(self, limits: dict[str, tuple[float, float]] | None = None) -> None:
+        self._limits = limits or RATE_LIMITS
+        self._state: dict[str, tuple[float, float]] = {}
+
+    def allow(self, kind: str, now: float | None = None) -> bool:
+        # Client-chosen names share ONE bucket: a key per made-up frame type
+        # would grow without bound.
+        if kind not in self._limits:
+            kind = "?"
+        cap, rate = self._limits.get(kind, (20, 10))
+        now = time.monotonic() if now is None else now
+        tokens, last = self._state.get(kind, (cap, now))
+        tokens = min(cap, tokens + (now - last) * rate)
+        if tokens < 1:
+            self._state[kind] = (tokens, now)
+            return False
+        self._state[kind] = (tokens - 1, now)
+        return True
+
+
+def _num(v: object) -> float | None:
+    """A finite JSON number (bools and NaN/Infinity — which Python's json
+    accepts but browsers' JSON.parse rejects — are refused)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    if not math.isfinite(f) or abs(f) > _COORD_CAP:
+        return None
+    return f
+
+
+def _ref(v: object) -> str | None:
+    return v if isinstance(v, str) and 0 < len(v) <= _MAX_REF else None
+
+
+def _ids(v: object, limit: int | None = None) -> list[str]:
+    """Valid object ids. ``limit`` is for decorative frames only — never cap
+    a removal list, or the objects past the cap come back to life."""
+    if not isinstance(v, list):
+        return []
+    return [x for x in v if isinstance(x, str) and 0 < len(x) <= _MAX_REF][:limit]
 
 
 @dataclass
@@ -303,9 +387,39 @@ async def collab_ws(websocket: WebSocket, doc_id: str) -> None:
     await websocket.accept()
 
     service = websocket.app.state.document_service
+    # Register the socket BEFORE the first await: a peer leaving at the same
+    # moment runs ``drop_if_empty``, and an empty room would be deleted under
+    # us (two halves of one board that never see each other).
     room = manager.room(doc_id)
     cid = manager.next_id()
     room.sockets[cid] = websocket
+    buckets = _Buckets()
+    acl_checked = time.monotonic()
+
+    async def recheck_acl() -> bool:
+        """Re-evaluate view/edit against the CURRENT meta (link policy
+        changed, board deleted). False ⇒ the caller closes."""
+        nonlocal may_edit, acl_checked
+        acl_checked = time.monotonic()
+        try:
+            fresh = await anyio.to_thread.run_sync(service.get, doc_id)
+        except Exception:
+            return False
+        if not can("view", fresh.meta):
+            return False
+        may_edit = can("edit", fresh.meta)
+        return True
+
+    async def watch_acl() -> None:
+        """A peer that only LISTENS sends no frame to trigger the check
+        above, yet would keep receiving the board."""
+        while True:
+            await asyncio.sleep(ACL_TTL)
+            if time.monotonic() - acl_checked >= ACL_TTL and not await recheck_acl():
+                await websocket.close(code=4403)
+                return
+
+    watcher = asyncio.create_task(watch_acl())
     try:
         await anyio.to_thread.run_sync(service.begin_live, doc_id)
     except DocumentNotFound:
@@ -323,6 +437,11 @@ async def collab_ws(websocket: WebSocket, doc_id: str) -> None:
             if not isinstance(msg, dict):
                 continue
             t = msg.get("t")
+            if not isinstance(t, str) or not buckets.allow(t):
+                continue  # unknown shape or over this frame type's budget
+            if time.monotonic() - acl_checked > ACL_TTL and not await recheck_acl():
+                await websocket.close(code=4403)
+                break
 
             if t == "hello":
                 # Everyone is a guest — the client-chosen display name/color
@@ -386,12 +505,12 @@ async def collab_ws(websocket: WebSocket, doc_id: str) -> None:
                     and isinstance(diagram.get("edges"), list)
                 ):
                     page_id = msg.get("pageId")
-                    if page_id is not None and (not isinstance(page_id, str) or len(page_id) > 128):
+                    if page_id is not None and _ref(page_id) is None:
                         continue
                     diagram = {**diagram, "nodes": local_paint_only(diagram["nodes"]),
                                "edges": local_paint_only(diagram["edges"])}
-                    rm_n = [v for v in (msg.get("removedNodeIds") or []) if isinstance(v, str)]
-                    rm_e = [v for v in (msg.get("removedEdgeIds") or []) if isinstance(v, str)]
+                    rm_n = _ids(msg.get("removedNodeIds"))
+                    rm_e = _ids(msg.get("removedEdgeIds"))
                     base = msg.get("baseDiagram")
                     if not (
                         isinstance(base, dict)
@@ -430,14 +549,13 @@ async def collab_ws(websocket: WebSocket, doc_id: str) -> None:
                     )
 
             elif t == "cursor":
-                x, y = msg.get("x"), msg.get("y")
-                if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                x, y = _num(msg.get("x")), _num(msg.get("y"))
+                if x is not None and y is not None:
                     info = room.users.get(cid, {})
                     # Cursors are PAGE-scoped like state frames: relay the
                     # sender's page id so viewers of another page don't see a
                     # ghost cursor floating over unrelated shapes. None ⇒
                     # legacy client (shown everywhere, as before).
-                    page_id = msg.get("pageId")
                     await manager.broadcast(
                         room,
                         {
@@ -447,13 +565,64 @@ async def collab_ws(websocket: WebSocket, doc_id: str) -> None:
                             "color": info.get("color", "#2563eb"),
                             "x": x,
                             "y": y,
-                            "pageId": page_id if isinstance(page_id, str) else None,
+                            "pageId": _ref(msg.get("pageId")),
                         },
                         exclude=cid,
                     )
+
+            elif t == "follow":
+                # Follow mode is presence-only: relay who follows whom so the
+                # leader starts streaming its viewport (and can show it).
+                target = msg.get("target")
+                if target is not None and (
+                    isinstance(target, bool) or not isinstance(target, int)
+                    or target == cid or target not in room.sockets
+                ):
+                    continue
+                await manager.broadcast(
+                    room, {"t": "follow", "id": cid, "target": target}, exclude=cid
+                )
+
+            elif t == "view":
+                vals = [_num(msg.get(k)) for k in ("x", "y", "w", "h")]
+                if any(v is None for v in vals) or vals[2] <= 0 or vals[3] <= 0:
+                    continue
+                x, y, w, h = vals
+                await manager.broadcast(room, {
+                    "t": "view", "id": cid, "pageId": _ref(msg.get("pageId")),
+                    "x": x, "y": y, "w": w, "h": h,
+                }, exclude=cid)
+
+            elif t == "react":
+                # Viewers and guests may react — it never touches the board.
+                kind = msg.get("kind")
+                x, y = _num(msg.get("x")), _num(msg.get("y"))
+                if kind not in REACTIONS or x is None or y is None:
+                    continue
+                info = room.users.get(cid, {})
+                await manager.broadcast(room, {
+                    "t": "react", "id": cid, "kind": kind, "x": x, "y": y,
+                    "pageId": _ref(msg.get("pageId")),
+                    "name": info.get("name", f"Guest {cid}"),
+                    "color": info.get("color", "#2563eb"),
+                }, exclude=cid)
+
+            elif t == "ink":
+                # "AI just touched these" highlight — only someone who may
+                # write the board can claim an edit happened on it.
+                if not may_edit:
+                    continue
+                nodes, edges = _ids(msg.get("nodeIds"), _MAX_INK_IDS), _ids(msg.get("edgeIds"), _MAX_INK_IDS)
+                if not nodes and not edges:
+                    continue
+                await manager.broadcast(room, {
+                    "t": "ink", "id": cid, "pageId": _ref(msg.get("pageId")),
+                    "nodeIds": nodes, "edgeIds": edges,
+                }, exclude=cid)
     except WebSocketDisconnect:
         pass
     finally:
+        watcher.cancel()
         room.sockets.pop(cid, None)
         room.users.pop(cid, None)
         await manager.broadcast(room, {"t": "bye", "id": cid})
