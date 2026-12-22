@@ -43,6 +43,7 @@ from app.services.ai import (
     AIService,
     AIUnavailable,
     ProviderSettings,
+    base_url_problem,
 )
 from app.services.pool import PoolLimited
 
@@ -82,6 +83,9 @@ def _settings_from_headers(request: Request) -> ProviderSettings | None:
             status_code=400,
             detail="Provider 'custom' needs X-AI-Base (an OpenAI-compatible base URL).",
         )
+    problem = base_url_problem(base) if provider == "custom" else None
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
     return ProviderSettings(
         provider=provider,
         api_key=key,
@@ -116,6 +120,12 @@ def _resolve_backend(request: Request) -> ProviderSettings | None:
             raise HTTPException(status_code=e.status, detail=str(e))
         return free_pool.settings()
     raise HTTPException(status_code=503, detail=_NO_BACKEND)
+
+
+def _bad_output(e: AIBadOutput, backend: ProviderSettings | None) -> dict:
+    """The 422 body. What a user-supplied address answered is not passed on."""
+    custom = backend is not None and backend.provider == "custom"
+    return {"message": str(e), "raw": "" if custom else e.raw}
 
 
 def _client_id(request: Request) -> str | None:
@@ -182,7 +192,7 @@ async def image_to_svg(
     except AIUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e))
     except AIBadOutput as e:
-        raise HTTPException(status_code=422, detail={"message": str(e), "raw": e.raw})
+        raise HTTPException(status_code=422, detail=_bad_output(e, backend))
     return SvgOut(svg=svg)
 
 
@@ -268,7 +278,7 @@ def text_to_diagram(
     except AIUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e))
     except AIBadOutput as e:
-        raise HTTPException(status_code=422, detail={"message": str(e), "raw": e.raw})
+        raise HTTPException(status_code=422, detail=_bad_output(e, backend))
 
 
 @router.post("/edit-diagram")
@@ -314,4 +324,4 @@ async def edit_diagram(
     except AIUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e))
     except AIBadOutput as e:
-        raise HTTPException(status_code=422, detail={"message": str(e), "raw": e.raw})
+        raise HTTPException(status_code=422, detail=_bad_output(e, backend))

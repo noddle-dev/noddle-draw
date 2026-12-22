@@ -58,6 +58,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from app.domain.diagram_metadata import sanitize_object_meta
+from app.security import egress
 from app.security.svg_sanitizer import sanitize_svg
 
 # Databricks serving-endpoint name for Claude Opus 4.8. Override per workspace
@@ -68,6 +69,23 @@ DEFAULT_ENDPOINT = "databricks-claude-opus-4-8"
 # scraper signature that Cloudflare-fronted APIs (e.g. Groq) reject with a 403
 # "error code: 1010", so every valid BYOK key otherwise failed.
 _USER_AGENT = "noddle-draw/1.0 (+https://draw.noddle.dev)"
+
+
+def allow_private_base_url() -> bool:
+    """Operator switch for a model server on the operator's own network. Off by
+    default: with it on, every user can make this server call internal hosts."""
+    return os.environ.get("AI_ALLOW_PRIVATE_BASE_URL", "").strip() == "1"
+
+
+def base_url_problem(api_base: str | None) -> str | None:
+    """Why this custom base URL can't be saved, or None. Shape only, no DNS."""
+    if not (api_base or "").strip():
+        return None
+    try:
+        egress.check_provider_url(api_base or "", allow_private=allow_private_base_url())
+    except egress.EgressRefused as e:
+        return str(e)
+    return None
 
 _HTTP_TIMEOUT = 150  # seconds per request — edit-diagram on a big board is slow
 # image→SVG asks for up to 8000 output tokens; slower models (full-size Claude,
@@ -503,6 +521,8 @@ class AIService:
         # plain attribute would race — thread-local keeps each request's usage
         # readable right after its own service call returns, in the same thread.
         self._usage_local = threading.local()
+        # Seam for tests; None = the real egress-guarded transport.
+        self.provider_transport: egress.ProviderTransport | None = None
 
     def last_call_usage(self) -> dict:
         """Normalized usage of the last AI call made on THIS thread (see
@@ -734,7 +754,7 @@ class AIService:
             url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
             return self._chat_openai_compatible(
                 url, {"Authorization": f"Bearer {key}"}, model, messages, max_tokens,
-                timeout=timeout,
+                timeout=timeout, user_url=True,
             )
         raise AIUnavailable(f"Unsupported AI provider: {provider}")
 
@@ -802,9 +822,12 @@ class AIService:
         max_tokens: int,
         timeout: float | None = None,
         extra_body: dict | None = None,
+        user_url: bool = False,
     ) -> str:
         """POST to any OpenAI-compatible /chat/completions endpoint (OpenAI,
         Gemini's OpenAI shim, and — content-wise — the Databricks call).
+        ``user_url``: the address came from a user, so it goes through the
+        egress guard and nothing it answers is quoted in an error.
         ``extra_body`` merges provider-specific fields (e.g. OpenRouter's
         ``models`` fallback array) into the payload."""
         payload: dict = {
@@ -818,10 +841,11 @@ class AIService:
         if "models" in payload:
             payload.pop("model", None)
         body = json.dumps(payload).encode()
-        req = urllib.request.Request(
-            url, data=body, method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": _USER_AGENT, **headers},
-        )
+        headers = {"Content-Type": "application/json", "User-Agent": _USER_AGENT, **headers}
+        if user_url:
+            data = self._post_user_url(url, headers, body, timeout or _HTTP_TIMEOUT)
+            return self._read_completion(data, model, quote=False)
+        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout or _HTTP_TIMEOUT) as r:
                 data = json.load(r)
@@ -849,10 +873,45 @@ class AIService:
             raise AIRetryable("AI response took too long (timeout) — try again or shorten the request.") from e
         except urllib.error.URLError as e:
             raise AIRetryable(f"Could not call the AI provider: {e.reason}") from e
+        return self._read_completion(data, model)
 
+    def _post_user_url(self, url: str, headers: dict, body: bytes, timeout: float) -> object:
+        """POST to a user-supplied address. Errors name the HTTP status at most:
+        nothing the other end sent is passed on."""
+        transport = self.provider_transport or egress.ProviderTransport(
+            allow_private=allow_private_base_url()
+        )
+        try:
+            res = transport.post(url, headers, body, idle_timeout_s=timeout)
+        except egress.EgressRefused as e:
+            raise AIUnavailable(str(e)) from e
+        except TimeoutError as e:
+            raise AIRetryable("AI response took too long (timeout) — try again or shorten the request.") from e
+        except egress.ProviderUnreachable as e:
+            raise AIRetryable("Could not reach the custom AI provider.") from e
+        except egress.ResponseTooLarge as e:
+            raise AIBadOutput("The custom AI provider sent too much data.") from e
+        except ValueError as e:  # http.client refuses the header
+            raise AIUnavailable("The API key contains characters that can't be sent.") from e
+        if res.status in (401, 403):
+            raise AIUnavailable(f"The custom AI provider rejected the request (HTTP {res.status}) — check the key and model access.")
+        if res.status == 429 or res.status >= 500:
+            raise AIRetryable(f"The custom AI provider is temporarily unavailable (HTTP {res.status}) — retrying may succeed.")
+        if res.status != 200:
+            raise AIBadOutput(f"The custom AI provider returned HTTP {res.status} — check the base URL and model.")
+        try:
+            return json.loads(res.body)
+        except (ValueError, RecursionError) as e:
+            raise AIBadOutput("The custom AI provider didn't return JSON — check the base URL.") from e
+
+    def _read_completion(self, data, model: str, quote: bool = True) -> str:
         try:
             content = data["choices"][0]["message"]["content"] or ""
+            if not quote and not isinstance(content, str):
+                raise TypeError("content")
         except (KeyError, IndexError, TypeError) as e:
+            if not quote:
+                raise AIBadOutput("The custom AI provider returned an unexpected format.") from e
             raise AIBadOutput(
                 f"AI returned an unexpected format: {e}", raw=json.dumps(data)[:500]
             ) from e
