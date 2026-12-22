@@ -9,7 +9,7 @@
 FROM node:20-slim AS web-build
 WORKDIR /web
 # Corporate-proxy support (opt-in, default = strict TLS): on networks with TLS
-# interception (e.g. VIB firewall re-signing registry.npmjs.org), pass the
+# interception (a corporate proxy re-signing registry.npmjs.org), pass the
 # proxy's root CA PEM so npm can verify the chain:
 #   docker build --build-arg EXTRA_CA_CERT="$(cat corp-root-ca.pem)" .
 ARG EXTRA_CA_CERT=""
@@ -54,6 +54,6 @@ USER noddle
 WORKDIR /app/backend
 EXPOSE 8000
 # Shell form so $PORT expands (Railway injects PORT; local compose keeps 8000).
-# --proxy-headers: behind Railway's edge, request.base_url must reflect the
-# real https scheme/host (OIDC redirect_uri is derived from it).
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"]
+# --no-proxy-headers: the app reads X-Forwarded-Proto and, on Railway, X-Real-IP
+# itself (app/api/client_address.py). uvicorn would believe X-Forwarded-For.
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --no-proxy-headers"]

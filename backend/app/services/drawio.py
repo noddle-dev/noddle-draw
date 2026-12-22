@@ -39,7 +39,7 @@ from defusedxml.ElementTree import fromstring as _safe_fromstring
 _MAX_XML_BYTES = 5_000_000
 _MAX_CELLS = 3_000
 # Cap on decompressed <diagram> size — a small deflate payload can inflate to
-# gigabytes (decompression bomb); stop well before that.
+# gigabytes (decompression bomb). One budget for ALL pages of a file.
 _MAX_INFLATED_BYTES = 8_000_000
 
 _DEFAULT_W, _DEFAULT_H = 120.0, 60.0
@@ -136,18 +136,19 @@ def _color(style: dict[str, str], key: str, fallback: str) -> str:
 # ---- decompress / page discovery ---------------------------------------------
 
 
-def _decode_diagram_text(text: str) -> ET.Element:
-    """The compressed <diagram> payload: base64 → raw-deflate → urldecode."""
+def _decode_diagram_text(text: str, budget: int) -> tuple[ET.Element, int]:
+    """The compressed <diagram> payload: base64 → raw-deflate → urldecode.
+    Inflates at most ``budget`` bytes; returns the element and what is left."""
     try:
         raw = base64.b64decode(text.strip(), validate=True)
-        # Bounded inflate: stop at the cap so a decompression bomb can't
-        # exhaust memory. unconsumed_tail non-empty ⇒ payload exceeds the cap.
         d = zlib.decompressobj(-15)
-        inflated = d.decompress(raw, _MAX_INFLATED_BYTES)
-        if d.unconsumed_tail:
+        inflated = d.decompress(raw, budget + 1)
+        if len(inflated) > budget:
             raise InvalidDrawio("Diagram content is too large to import.")
+        if not d.eof:
+            raise InvalidDrawio("Could not decompress the diagram content.")
         xml_text = urllib.parse.unquote(inflated.decode("utf-8"))
-        return _safe_fromstring(xml_text)
+        return _safe_fromstring(xml_text), budget - len(inflated)
     except InvalidDrawio:
         raise
     except Exception as e:  # noqa: BLE001 — any failure = not a drawio payload
@@ -161,11 +162,12 @@ def _models(root: ET.Element) -> list[tuple[str, ET.Element]]:
     if root.tag != "mxfile":
         raise InvalidDrawio("File is not a draw.io format (mxfile).")
     pages: list[tuple[str, ET.Element]] = []
+    budget = _MAX_INFLATED_BYTES
     for i, diagram in enumerate(root.findall("diagram")):
         name = diagram.get("name") or f"Page {i + 1}"
         model = diagram.find("mxGraphModel")
         if model is None:
-            model = _decode_diagram_text(diagram.text or "")
+            model, budget = _decode_diagram_text(diagram.text or "", budget)
             if model.tag != "mxGraphModel":
                 inner = model.find("mxGraphModel")
                 if inner is None:

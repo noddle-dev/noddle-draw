@@ -26,7 +26,7 @@ from app.domain.diagram_metadata import sanitize_diagram_metadata, sanitize_page
 from app.domain.ids import is_valid_id, new_id
 from app.domain.models import Document, DocumentMeta, DocumentVersion
 from app.domain.repository import DocumentRepository, VersionRepository
-from app.security.svg_sanitizer import sanitize_svg
+from app.security.svg_sanitizer import local_paint_only, sanitize_svg
 
 # Sentinel distinguishing "not provided" from an explicit None (keep diagram
 # unchanged).
@@ -331,8 +331,8 @@ class DocumentService:
                     # Presentation visibility is durable page metadata.
                     **({"hidden": True} if pg.get("hidden") is True else {}),
                     **({"metadata": page_meta} if page_meta else {}),
-                    "nodes": nodes,
-                    "edges": edges,
+                    "nodes": local_paint_only(nodes),
+                    "edges": local_paint_only(edges),
                 })
             if not pages:
                 raise InvalidDiagram("Diagram has no valid pages.")
@@ -342,7 +342,7 @@ class DocumentService:
             edges = diagram.get("edges")
             if not isinstance(nodes, list) or not isinstance(edges, list):
                 raise InvalidDiagram("Diagram needs 'nodes' and 'edges' as arrays.")
-            payload = {"nodes": nodes, "edges": edges}
+            payload = {"nodes": local_paint_only(nodes), "edges": local_paint_only(edges)}
         # Optional semantic metadata on the diagram root (both shapes) — bounded
         # and sanitized; an empty result is simply omitted.
         root_meta = sanitize_diagram_metadata(diagram.get("metadata"))

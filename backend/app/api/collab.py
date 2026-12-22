@@ -41,7 +41,8 @@ publish into the same room. For the same field the last arriving write wins:
                                           # comments REST handlers after every
                                           # mutation (see push_to_room)
 
-Close codes: 4404 unknown/malformed doc id · 4403 legacy private board ·
+Close codes: 4404 unknown/malformed doc id · 4403 legacy private board,
+or a page of another site ·
 4001 evicted by a newer connection with the same clientId.
 
 The service keeps the live diagram in memory while the room is open so late
@@ -58,12 +59,14 @@ import json
 import re
 from dataclasses import dataclass, field
 from itertools import count
+from urllib.parse import urlsplit
 
 import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.domain.diagram_merge import pages_of
-from app.domain.ids import is_valid_id
+from app.domain.ids import clean_color, is_valid_id
+from app.security.svg_sanitizer import local_paint_only
 from app.services.documents import DocumentNotFound, InvalidDiagram
 
 router = APIRouter()
@@ -247,8 +250,37 @@ def _clean_str(v: object, fallback: str, cap: int = 40) -> str:
     return (s.strip() or fallback)[:cap]
 
 
+_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+
+
+def origin_allowed(websocket: WebSocket) -> bool:
+    """Browsers name the page that opened a socket, and CORS does not cover
+    WebSockets: only our own pages and NODDLE_ALLOWED_ORIGINS may join a room.
+    Clients that are not browsers send no Origin."""
+    origin = websocket.headers.get("origin")
+    if origin is None:
+        return True
+    if origin in websocket.app.state.settings.allowed_origins:
+        return True
+    page = urlsplit(origin)
+    if page.scheme not in ("http", "https") or not page.netloc:
+        return False
+    # A proxy that rewrites Host names the public one in X-Forwarded-Host (a
+    # page cannot set either header on a WebSocket).
+    hosts = {websocket.headers.get(h, "").strip().lower() for h in ("host", "x-forwarded-host")}
+    if page.netloc.lower() in hosts - {""}:
+        return True
+    # Dev: the Vite server on another local port proxies to this one.
+    return page.hostname in _LOOPBACK and any(
+        urlsplit(f"//{h}").hostname in _LOOPBACK for h in hosts if h
+    )
+
+
 @router.websocket("/ws/documents/{doc_id}")
 async def collab_ws(websocket: WebSocket, doc_id: str) -> None:
+    if not origin_allowed(websocket):
+        await websocket.close(code=4403)
+        return
     if not is_valid_id(doc_id):
         await websocket.close(code=4404)
         return
@@ -317,7 +349,7 @@ async def collab_ws(websocket: WebSocket, doc_id: str) -> None:
                         await manager.broadcast(room, {"t": "bye", "id": other})
                 room.users[cid] = {
                     "name": _clean_str(msg.get("name"), f"Guest {cid}"),
-                    "color": _clean_str(msg.get("color"), "#2563eb", 16),
+                    "color": clean_color(msg.get("color"), "#2563eb"),
                     "kind": "guest",
                     "client_id": client_id,
                 }
@@ -356,6 +388,8 @@ async def collab_ws(websocket: WebSocket, doc_id: str) -> None:
                     page_id = msg.get("pageId")
                     if page_id is not None and (not isinstance(page_id, str) or len(page_id) > 128):
                         continue
+                    diagram = {**diagram, "nodes": local_paint_only(diagram["nodes"]),
+                               "edges": local_paint_only(diagram["edges"])}
                     rm_n = [v for v in (msg.get("removedNodeIds") or []) if isinstance(v, str)]
                     rm_e = [v for v in (msg.get("removedEdgeIds") or []) if isinstance(v, str)]
                     base = msg.get("baseDiagram")
