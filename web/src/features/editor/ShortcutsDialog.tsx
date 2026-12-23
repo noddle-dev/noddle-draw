@@ -1,7 +1,10 @@
 /**
  * features/editor/ShortcutsDialog — the "?" keyboard-shortcuts sheet
- * (Excalidraw help dialog). Pure presentation: every key listed here is
- * handled in Canvas.tsx / SimpleMode.tsx — keep the two in sync.
+ * (Excalidraw help dialog). Pure presentation. The rows must agree with the
+ * key handlers. The handlers are in features/canvas/Canvas.tsx,
+ * features/editor/SimpleMode.tsx, features/editor/PresentHud.tsx (present
+ * mode), and the label editors features/diagram/nodeTextEdit.ts and
+ * features/diagram/edgeLabelEdit.ts.
  */
 import { useEffect, useRef } from "react";
 import { useAppStore } from "../../state/appStore";
@@ -20,7 +23,7 @@ const GROUPS: { title: string; rows: [string, string][] }[] = [
     rows: [
       ["⌘ Z", "Undo"], ["⌘ ⇧ Z", "Redo"], ["⌘ C / ⌘ V", "Copy / paste"], ["⌘ D", "Duplicate"],
       ["⌘ ⌥ C", "Copy styles"], ["⌘ ⌥ V", "Paste styles"], ["⌘ A", "Select all"],
-      ["⌘ G / ⌘ ⇧ G", "Group / ungroup"], ["Del", "Delete"], ["Enter / type", "Edit label"],
+      ["⌘ G / ⌘ ⇧ G", "Group / ungroup"], ["Del / ⌫", "Delete"], ["Enter / type", "Edit label"],
     ],
   },
   {
@@ -45,6 +48,25 @@ const GROUPS: { title: string; rows: [string, string][] }[] = [
       ["→ / Space", "Next slide"], ["←", "Previous slide"], ["Home / End", "First / last slide"],
       ["F", "Focus content"], ["⇧ 1", "Fit slide"], ["K", "Laser pointer"], ["H", "Pan"],
       ["C", "Hide / show controls"], ["Esc", "End the presentation"],
+    ],
+  },
+  // The label editors own these keys, not Canvas.tsx. A shape label and a text
+  // element keep plain Enter for a new line, so they need the modifier to
+  // finish. A connector label has one line only. Esc saves the edit too.
+  {
+    title: "Editing text",
+    rows: [
+      ["⌘ Enter", "Finish a shape or text label"], ["Enter", "Finish a connector label"],
+      ["Esc", "Save and close the edit"],
+    ],
+  },
+  // PresentHud.tsx runs its own handler. Hidden pages are not slides, so the
+  // arrows move through the visible pages only.
+  {
+    title: "Presentation",
+    rows: [
+      ["→ · Space", "Next slide"], ["←", "Previous slide"], ["Home / End", "First / last slide"],
+      ["C", "Show / hide controls"], ["Esc", "Exit presentation"],
     ],
   },
 ];
