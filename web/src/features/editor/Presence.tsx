@@ -1,9 +1,17 @@
 /**
  * features/editor/Presence — avatars of everyone in the live-collab room,
  * plus AI-Noddle as a permanent co-editor (pulses while it edits).
+ *
+ * A human collaborator's avatar is a button: click it to FOLLOW them (my
+ * camera tracks their viewport + page — see features/collab/LiveLayer);
+ * click again to stop. Followers of mine wear a small eye mark. The doodle
+ * reaction trigger sits next to the stack (outside `.presence`, so it stays
+ * on narrow screens where the avatar stack is hidden).
  */
-import { useCollabStore, getIdentity, type Peer } from "../../state/collabStore";
+import { useCollabStore, getIdentity, followPeer, type Peer } from "../../state/collabStore";
 import { useAppStore } from "../../state/appStore";
+import { ReactionPicker } from "../collab/ReactionPicker";
+import { FollowEyeGlyph } from "../collab/ReactionDoodles";
 
 /** Claude's starburst mark — shown for MCP agents the server tags icon="claude". */
 function ClaudeMark() {
@@ -39,6 +47,8 @@ export function Presence() {
   const peers = useCollabStore((s) => s.peers);
   const you = useCollabStore((s) => s.you);
   const connected = useCollabStore((s) => s.connected);
+  const following = useCollabStore((s) => s.following);
+  const followers = useCollabStore((s) => s.followers);
   const aiThinking = useAppStore((s) => s.aiThinking);
   const me = getIdentity();
 
@@ -47,31 +57,52 @@ export function Presence() {
     ? onePerPerson(peers, you)
     : [{ id: -1, name: me.name, color: me.color }];
 
+  const followable = (p: Peer) => connected && p.id !== you && p.id >= 0 && p.kind !== "agent";
+
   return (
-    <div className="presence">
-      {list.slice(0, 6).map((p) => (
+    <>
+      <div className="presence" role="group" aria-label="People on this board">
+        {list.slice(0, 6).map((p) => {
+          const isFollowed = following === p.id;
+          const followsMe = followers.includes(p.id);
+          const label = p.id === you
+            ? `${p.name} (you)`
+            : p.kind === "agent"
+              ? `${p.name} (AI agent via MCP)`
+              : `${isFollowed ? "Stop following" : "Follow"} ${p.name}${followsMe ? " — following you" : ""}`;
+          const body = (
+            <>
+              {isClaude(p) ? <ClaudeMark /> : p.name.replace(/^Guest-/, "").slice(0, 2).toUpperCase()}
+              <span className="dot" style={{ background: "#16a34a" }} />
+              {followsMe && <span className="follows-me" aria-hidden="true"><FollowEyeGlyph size={10} /></span>}
+            </>
+          );
+          const cls = `avatar${isClaude(p) ? " agent-claude" : ""}${isFollowed ? " followed" : ""}`;
+          const style = { background: isClaude(p) ? "#faf9f5" : p.color, ["--peer" as string]: p.color };
+          return followable(p) ? (
+            <button key={p.id} type="button" className={`${cls} avatar-btn`} title={label} aria-label={label}
+              aria-pressed={isFollowed} style={style}
+              onClick={() => followPeer(isFollowed ? null : p.id)}>
+              {body}
+            </button>
+          ) : (
+            <span key={p.id} className={cls} title={label} style={style}>{body}</span>
+          );
+        })}
+        {list.length > 6 && (
+          <span className="avatar" style={{ background: "var(--faint)" }}>+{list.length - 6}</span>
+        )}
+        {/* AI-Noddle — always in the room as a co-editor; pulses while editing */}
         <span
-          key={p.id}
-          className={`avatar${isClaude(p) ? " agent-claude" : ""}`}
-          title={p.id === you ? `${p.name} (you)` : p.kind === "agent" ? `${p.name} (AI agent via MCP)` : p.name}
-          style={{ background: isClaude(p) ? "#faf9f5" : p.color }}
+          className={`avatar claude${aiThinking ? " thinking" : ""}`}
+          title={aiThinking ? "AI-Noddle is editing the diagram…" : "AI-Noddle — co-editor (chat to ask for edits)"}
+          style={{ background: "var(--grad)" }}
         >
-          {isClaude(p) ? <ClaudeMark /> : p.name.replace(/^Guest-/, "").slice(0, 2).toUpperCase()}
-          <span className="dot" style={{ background: "#16a34a" }} />
+          ✦
+          <span className="dot" style={{ background: aiThinking ? "#f59e0b" : "#16a34a" }} />
         </span>
-      ))}
-      {list.length > 6 && (
-        <span className="avatar" style={{ background: "var(--faint)" }}>+{list.length - 6}</span>
-      )}
-      {/* AI-Noddle — always in the room as a co-editor; pulses while editing */}
-      <span
-        className={`avatar claude${aiThinking ? " thinking" : ""}`}
-        title={aiThinking ? "AI-Noddle is editing the diagram…" : "AI-Noddle — co-editor (chat to ask for edits)"}
-        style={{ background: "var(--grad)" }}
-      >
-        ✦
-        <span className="dot" style={{ background: aiThinking ? "#f59e0b" : "#16a34a" }} />
-      </span>
-    </div>
+      </div>
+      <ReactionPicker />
+    </>
   );
 }

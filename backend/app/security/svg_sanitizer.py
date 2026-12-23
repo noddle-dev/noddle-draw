@@ -62,7 +62,14 @@ ALLOWED_ATTRS = {
 _SAFE_URL = re.compile(r"^\s*(#|data:image/)", re.I)
 
 DANGEROUS_URL = re.compile(r"^\s*(javascript|vbscript|data:text/html)", re.I)
-CSS_URL = re.compile(r"url\(\s*['\"]?\s*(javascript|vbscript)", re.I)
+
+_CSS_COMMENT = re.compile(r"/\*.*?(\*/|$)", re.S)
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\n\r\f])|(.)|$)", re.S)
+# Everything in CSS that can fetch. An unclosed url( runs to the end of the text.
+_CSS_URL = re.compile(r"url\(\s*(\"[^\"]*\"|'[^']*'|[^)]*)\s*(?:\)|$)", re.I)
+_CSS_IMPORT = re.compile(r"@import[^;]*(;|$)", re.I)
+_CSS_FETCHER = re.compile(r"(?:-webkit-)?(?:image-set|cross-fade|image|src|expression)\s*\([^;}]*", re.I)
+_CSS_BINDING = re.compile(r"(?:-moz-binding|behavior)\s*:[^;}]*", re.I)
 
 
 def _local(tag: str) -> str:
@@ -78,27 +85,68 @@ def _clean_href(value: str) -> str | None:
     return None  # drop remote / dangerous references
 
 
-def _clean_style(value: str) -> str:
-    # Strip any style declaration containing a script-y url()
-    if CSS_URL.search(value):
-        return ""
-    return value
+def _css_unescape(css: str) -> str:
+    def _char(m: "re.Match[str]") -> str:
+        if m[1]:
+            code = int(m[1], 16)
+            return chr(code) if 0 < code < 0xD800 or 0xDFFF < code <= 0x10FFFF else "\ufffd"
+        return m[3] or ""  # escaped newline = nothing
+
+    return _CSS_ESCAPE.sub(_char, css)
 
 
-def _clean_css(css: str) -> str:
-    """Sanitize the text content of a <style> element: drop @import and any
-    dangerous url()/expression() while keeping local #refs (markers, gradients)
-    and data:image URLs intact."""
+def _drop_fetches(css: str) -> str:
+    def _url(m: "re.Match[str]") -> str:
+        return m.group(0) if _SAFE_URL.match(m.group(1).strip("'\" \t\r\n")) else "none"
+
+    css = _CSS_IMPORT.sub("", css)
+    css = _CSS_BINDING.sub("", css)
+    css = _CSS_FETCHER.sub("none", css)
+    return _CSS_URL.sub(_url, css)
+
+
+def clean_css(css: str) -> str:
+    """CSS that loads nothing: ``url()`` only for local ``#refs`` and embedded
+    images, no imports or other fetching functions.
+
+    CSS can spell the same word many ways (``u\\72l(``, comments inside it), so
+    the decision is made on the DECODED text. Text that is already clean is
+    returned untouched; otherwise the decoded, cleaned text is — repeated until
+    nothing changes, so removing one piece can't assemble another."""
     if not css:
         return css
-    css = re.sub(r"@import[^;]*;?", "", css, flags=re.I)
-    css = re.sub(r"expression\s*\(", "(", css, flags=re.I)
+    # Judged with and without comments: "/*" inside a string is not a comment.
+    views = [_css_unescape(css), _css_unescape(_CSS_COMMENT.sub("", css))]
+    if all(_drop_fetches(v) == v and _css_unescape(v) == v for v in views):
+        return css
+    decoded = css
+    for _ in range(8):
+        cleaned = _drop_fetches(_css_unescape(decoded))
+        cleaned = _drop_fetches(_css_unescape(_CSS_COMMENT.sub("", cleaned)))
+        if cleaned == decoded:
+            return cleaned
+        decoded = cleaned
+    return ""
 
-    def _url(m: "re.Match[str]") -> str:
-        inner = m.group(1).strip().strip("'\"")
-        return m.group(0) if _SAFE_URL.match(inner) else "none"
 
-    return re.sub(r"url\(([^)]*)\)", _url, css, flags=re.I)
+_PAINT_KEYS = ("fill", "stroke", "textColor")
+
+
+def local_paint_only(objects: list) -> list:
+    """Diagram nodes/edges whose colours and image load nothing remote — the
+    same rule for the editable JSON, which the client turns into SVG."""
+    out = []
+    for o in objects:
+        if isinstance(o, dict):
+            bad = {k: "none" for k in _PAINT_KEYS
+                   if isinstance(o.get(k), str) and ("(" in o[k] or "\\" in o[k]) and clean_css(o[k]) != o[k]}
+            href = o.get("imageHref")
+            if href and not (isinstance(href, str) and href.startswith("data:image/")):
+                bad["imageHref"] = ""
+            if bad:
+                o = {**o, **bad}
+        out.append(o)
+    return out
 
 
 def _sanitize_element(el: ET.Element) -> bool:
@@ -107,7 +155,10 @@ def _sanitize_element(el: ET.Element) -> bool:
         return False
 
     if _local(el.tag) == "style":
-        el.text = _clean_css(el.text or "")
+        # Child elements would split one rule into pieces checked separately.
+        el.text = clean_css("".join(el.itertext()))
+        for child in list(el):
+            el.remove(child)
 
     for name in list(el.attrib.keys()):
         local = _local(name)
@@ -126,10 +177,11 @@ def _sanitize_element(el: ET.Element) -> bool:
                 del el.attrib[name]
             else:
                 el.attrib[name] = cleaned
-        elif local == "style":
-            el.attrib[name] = _clean_style(val)
         elif DANGEROUS_URL.search(val):
             del el.attrib[name]
+        elif local not in ("d", "points", "id", "class"):
+            # style, and every attribute that is CSS underneath (fill, mask, …)
+            el.attrib[name] = clean_css(val)
 
     # recurse, dropping disallowed children
     for child in list(el):

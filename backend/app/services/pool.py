@@ -18,6 +18,7 @@ for an abuse brake (the OpenRouter account itself is the hard backstop).
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import threading
@@ -60,6 +61,17 @@ def _int_env(name: str, default: int) -> int:
         return int(os.environ.get(name, "") or default)
     except ValueError:
         return default
+
+
+def _bucket(ip: str) -> str:
+    """The limit key: an IPv6 subscriber owns a whole /64, so it counts as one."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip or "unknown"
+    if addr.version == 6:
+        return str(ipaddress.ip_network((addr, 64), strict=False))
+    return ip
 
 
 class FreePool:
@@ -107,7 +119,7 @@ class FreePool:
                 "Human check failed for the free AI tier — reload the page and "
                 "try again, or add your own API key in AI settings.",
             )
-        ip = ip or "unknown"
+        ip = _bucket(ip)
         now = time.time()
         with self._lock:
             self._roll_day()

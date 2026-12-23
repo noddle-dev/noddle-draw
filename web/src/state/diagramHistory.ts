@@ -94,6 +94,7 @@ export function pauseHistory<T>(fn: () => T): T {
     paused -= 1;
     committed = snap(); // programmatic state becomes the new baseline
     if (timer) { clearTimeout(timer); timer = null; }
+    sync(); // a dropped pending edit must not leave canUndo lit
   }
 }
 
@@ -107,6 +108,11 @@ export function commitHistoryNow(): void {
     timer = null;
   }
   if (paused > 0) return;
+  recordPending();
+}
+
+/** Diff the live board against the last checkpoint and push it as a step. */
+function recordPending(): void {
   const now = snap();
   const step = diff(committed, now);
   if (!step) return;
@@ -118,12 +124,21 @@ export function commitHistoryNow(): void {
 }
 
 export function resetHistory() {
+  if (timer) { clearTimeout(timer); timer = null; }
   past = [];
   future = [];
   pageStacks.clear();
-  currentHistoryPage = null;
+  // Keep `currentHistoryPage`: openDoc → loadFromPayload has ALREADY switched
+  // to the opened board's active page, and nulling it here made the next page
+  // switch skip stashing that page's stacks — its whole undo history vanished.
   committed = snap();
   sync();
+}
+
+/** Re-label the LIVE stacks as belonging to `pageId` without stashing or
+ * loading anything (a board adopting its first page id, or leaving pages). */
+export function adoptHistoryPage(pageId: string | null): void {
+  currentHistoryPage = pageId;
 }
 
 // --- per-PAGE undo/redo stacks ------------------------------------------------
@@ -155,16 +170,13 @@ export function startDiagramHistory() {
     if (paused > 0) return;
     if (state.nodes === prev.nodes && state.edges === prev.edges) return;
     if (timer) clearTimeout(timer);
+    // A pending edit IS undoable already: callers gate ⌘Z / the undo button
+    // on canUndo, so without this the very first gesture after opening a
+    // board (still inside the idle window) could not be undone at all.
+    if (!useDiagramHistory.getState().canUndo) useDiagramHistory.setState({ canUndo: true });
     timer = setTimeout(() => {
       timer = null;
-      const now = snap();
-      const step = diff(committed, now);
-      if (!step) return;
-      past.push(step);
-      if (past.length > 200) past.shift();
-      future = [];
-      committed = now;
-      sync();
+      recordPending();
     }, DEBOUNCE_MS);
   });
 }
@@ -182,8 +194,12 @@ export const useDiagramHistory = create<HistoryState>(() => ({
   canRedo: false,
 
   undo() {
-    if (!past.length) return;
-    if (timer) { clearTimeout(timer); timer = null; committed = snap(); }
+    // A gesture still inside the 350ms idle window is the user's LATEST edit:
+    // record it now so ⌘Z reverts IT. (It used to be folded silently into the
+    // baseline, so ⌘Z right after a move/type skipped it and undid the edit
+    // BEFORE — the fresh change then could never be undone.)
+    commitHistoryNow();
+    if (!past.length) { sync(); return; } // the pending change was a no-op
     const step = past.pop()!;
     applyStep(step, "before"); // revert ONLY the objects in this step
     future.push(step);
@@ -191,8 +207,11 @@ export const useDiagramHistory = create<HistoryState>(() => ({
   },
 
   redo() {
+    // A pending edit is newer than the redo stack — recording it clears the
+    // stack (standard: a new edit invalidates redo) instead of replaying
+    // stale steps over it.
+    commitHistoryNow();
     if (!future.length) return;
-    if (timer) { clearTimeout(timer); timer = null; committed = snap(); }
     const step = future.pop()!;
     applyStep(step, "after");
     past.push(step);

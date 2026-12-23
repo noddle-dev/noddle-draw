@@ -402,8 +402,10 @@ export function shapeElement(node: DiagramNode) {
       // Uploaded raster stretched to the node box (preserveAspectRatio="none"
       // keeps the visual identical to the rect geometry that ports/perimeter
       // routing use). Optional frame drawn only when the user sets a stroke.
-      if (!node.imageHref) {
-        // Missing/stripped href (e.g. foreign board): dashed placeholder.
+      if (!node.imageHref?.startsWith("data:image/")) {
+        // Only embedded rasters render (same rule as the server's SVG
+        // sanitizer), so a shared board can't make a viewer's browser call
+        // another site. Anything else: dashed placeholder.
         return (
           <rect x={x} y={y} width={w} height={h} fill="#f1f3f7"
             stroke="#9aa1ad" strokeWidth={1.5} strokeDasharray="6 4" />

@@ -38,7 +38,8 @@ PG_TEST_DSN=postgres://... python -m pytest backend/tests -q   # exercise Pg ada
 ```
 
 There is no Python linter/formatter config checked in; match surrounding style.
-`npm run typecheck` (`tsc --noEmit`) is the only frontend gate — there is no ESLint config.
+Frontend gates: `npm run typecheck` (`tsc --noEmit`), `npm run check:logic`
+(X-ray, replay, palette logic) and `npm run check:gif` — there is no ESLint config.
 
 ## Architecture
 
@@ -124,6 +125,10 @@ There is no Python linter/formatter config checked in; match surrounding style.
   behind per-IP rate limits, a global daily budget and optional Cloudflare
   Turnstile (`TURNSTILE_SECRET` set ⇒ requests need `X-Turnstile-Token`);
   its counters are in-memory (another single-instance dependency).
+- `edit_diagram` asks for add/update/delete ops (`_apply_ops`: an update merges
+  onto the stored object); text/image→diagram emit the full board model.
+  `services/diagram_layout.py` then repairs overlaps, after an edit only for
+  objects it added. `palette` is `"board"` (default) or `"free"`.
 - AI edits 3-way MERGE onto the current board (snapshot the model saw vs its
   output vs the live board) — only objects the model actually changed are
   applied, so edits made while it works survive. Don't regress to
@@ -152,7 +157,9 @@ There is no Python linter/formatter config checked in; match surrounding style.
   ☰ File menu = `SimpleFileMenu.tsx`, left style panel = `DrawStylePanel.tsx`,
   floating Properties/AI panel = `appStore.simplePanelOpen`, Library browser
   = `features/library/` (`L`), `?` = `ShortcutsDialog.tsx` (hand-kept key
-  list), ⌥Z zen (`appStore.zenMode`), status feedback = `EditorScreen`'s
+  list), ⌘K = `CommandPalette.tsx` (+ pure `fuzzy.ts`), ⌥M = `Minimap.tsx`,
+  ⇧X X-ray = `features/xray/` + `xrayStore` (never saved), ⇧R replay =
+  `features/canvas/inkReplay.ts`, follow/reactions = `features/collab/`, ⌥Z zen (`appStore.zenMode`), status feedback = `EditorScreen`'s
   `SimpleToast` (there is no status bar). Embeds mount no chrome. Kept in
   step with the commercial edition's editor — see "Two editions" there.
 - Features under `features/*` never import another feature's internals —

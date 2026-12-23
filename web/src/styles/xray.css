@@ -1,0 +1,49 @@
+/* X-ray (features/xray): outage reach + owner/tech/role lenses. */
+#diagram-layer [data-diagram-node], #diagram-layer [data-diagram-edge] { transition: opacity .25s ease; }
+.canvas-host[data-xray="impact"] [data-diagram-node] { cursor: pointer !important; }
+.canvas-host[data-xray="lens"] [data-diagram-node] { cursor: default !important; }
+/* the board's own editing marks would compete with X-ray's */
+.canvas-host[data-xray] #diagram-layer [data-diagram-node] [data-editor-only] { visibility: hidden; }
+
+.xray-mark { animation: xray-in .32s cubic-bezier(.2, .8, .25, 1) both; }
+.xray-edge { stroke-width: 3; stroke-linecap: round; stroke-dasharray: 2 9; animation: xray-in .3s both, xray-run .7s linear infinite; }
+@keyframes xray-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes xray-run { to { stroke-dashoffset: -11; } }
+
+.xray {
+  position: absolute; left: 12px; bottom: 68px; z-index: 15; width: 308px; max-width: calc(100% - 24px);
+  padding: 10px 12px 12px; border-radius: 14px; background: #fff; color: #2d3142;
+  border: 1px solid #e2e3ee; box-shadow: 0 10px 30px rgba(45, 49, 66, .14); font-size: 13px; line-height: 1.45;
+}
+.xray header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.xray button { font: inherit; color: inherit; cursor: pointer; }
+.xray button:focus-visible { outline: 2px solid #6965db; outline-offset: 2px; }
+.xray-tabs { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: #f1f1f7; }
+.xray-tabs button { padding: 6px 11px; white-space: nowrap; border: 0; border-radius: 8px; background: none; font-weight: 600; color: #4f5d75; }
+.xray-tabs button[aria-pressed="true"] { background: #fff; color: #2d3142; box-shadow: 0 1px 3px rgba(45, 49, 66, .16); }
+.xray-tabs.small button { padding: 4px 10px; font-size: 12.5px; }
+.xray-close { display: grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: 8px; background: none; }
+.xray-close:hover { background: #f1f1f7; }
+.xray-answer { margin: 12px 2px 0; font-size: 14px; overflow-wrap: anywhere; }
+.xray-note { margin: 6px 2px 0; color: #4f5d75; overflow-wrap: anywhere; }
+.xray-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 2px 0; color: #4f5d75; }
+.xray .xray-link { margin-left: auto; padding: 4px 2px; border: 0; background: none; color: #5753c9; font-weight: 600; }
+.xray-legend { list-style: none; margin: 10px 0 0; padding: 0; max-height: 240px; overflow-y: auto; }
+.xray-legend button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 6px; border: 0; border-radius: 8px; background: none; text-align: left; }
+.xray-legend button:hover { background: #f6f6fb; }
+.xray-legend button[aria-pressed="true"] { background: #efeefc; }
+.xray-legend i { flex: none; width: 12px; height: 12px; border-radius: 4px; }
+.xray-legend span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.xray-legend b { font-weight: 600; color: #4f5d75; font-variant-numeric: tabular-nums; }
+.editor.presenting .xray { bottom: 14px; left: 14px; }
+.editor:has(.xray) .present-caption { display: none; }
+
+@media (max-width: 640px) {
+  .xray { left: 12px; right: 12px; bottom: 112px; width: auto; }
+  .editor.presenting .xray { right: 14px; bottom: 84px; }
+  .xray-legend { max-height: 132px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .xray-mark, .xray-edge { animation: none; }
+  #diagram-layer [data-diagram-node], #diagram-layer [data-diagram-edge] { transition: none; }
+}

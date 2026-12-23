@@ -26,7 +26,7 @@ import type {
 import { mergeBoardMetadata } from "../editor-core/diagram/semantics";
 import { useDiagramStore } from "./diagramStore";
 import { onCollabPageState, setLocalPageId, suppressDiagramBroadcast } from "./collabStore";
-import { pauseHistory, switchHistoryPage } from "./diagramHistory";
+import { adoptHistoryPage, commitHistoryNow, pauseHistory, switchHistoryPage } from "./diagramHistory";
 
 // --- per-board "last active page" (restored on reload) -----------------------
 let currentDocId: string | null = null;
@@ -123,6 +123,10 @@ function snapshotActive(id: string | null, cache: Record<string, PageContent>) {
 /** Load a page into the live diagram WITHOUT echoing it as a collab edit, and
  * tell collab which page is now active (so remote state is filtered by page). */
 function loadIntoDiagram(pageId: string, content: PageContent) {
+  // An edit still inside the history idle window belongs to the page being
+  // LEFT — record it on that page's stack before the load re-baselines
+  // (otherwise a move made <350ms before switching could never be undone).
+  commitHistoryNow();
   setLocalPageId(pageId);
   // A page switch is neither a collab edit nor an undo step.
   pauseHistory(() => {
@@ -139,11 +143,12 @@ function loadIntoDiagram(pageId: string, content: PageContent) {
 /** A board that never touched the pages store (blank/new, never saved with a
  * diagram) saves as legacy `{nodes,edges}` — which has no place for metadata.
  * Adopt the live diagram as page "p1" (the same deterministic id the legacy
- * wrap uses) so semantics persist. */
-function ensurePages(): void {
+ * wrap uses) so semantics persist and the board can be presented. */
+export function ensurePages(): void {
   const s = usePagesStore.getState();
   if (s.pages.length) return;
   usePagesStore.setState({ pages: [{ id: "p1", name: "Page 1" }], activeId: "p1", cache: {} });
+  adoptHistoryPage("p1"); // the live undo stack IS this page's from now on
   setLocalPageId("p1");
   rememberActive("p1");
 }
@@ -321,6 +326,7 @@ export const usePagesStore = create<PagesState>((set, get) => ({
   },
 
   reset() {
+    adoptHistoryPage(null);
     set({ pages: [], activeId: null, cache: {}, metadata: undefined });
   },
 }));

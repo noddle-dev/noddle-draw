@@ -1,0 +1,199 @@
+/* ==========================================================================
+   editor-chrome.css — command palette (⌘K), minimap island, landing pulse,
+   cinematic Present caption, context-menu rows. Editor ink/violet, the same
+   keycaps as the shortcuts sheet; every motion has a reduced-motion fallback.
+   ========================================================================== */
+
+/* ---------------- command palette ---------------- */
+.cmdk-backdrop {
+  position: fixed; inset: 0; z-index: 210;
+  background: rgba(45, 49, 66, 0.22);
+  backdrop-filter: blur(2px);
+  display: flex; justify-content: center; align-items: flex-start;
+  padding: min(14vh, 120px) 16px 16px;
+  animation: cmdk-fade 140ms ease-out;
+}
+.cmdk {
+  width: min(640px, 100%);
+  max-height: min(560px, calc(100vh - 2 * min(14vh, 120px)));
+  display: flex; flex-direction: column;
+  background: #fff; color: #2d3142;
+  border: 1.5px solid #2d3142;
+  /* the hand-drawn box: uneven radii read as a pencilled rectangle */
+  border-radius: 18px 14px 20px 12px / 12px 20px 14px 18px;
+  box-shadow: 4px 5px 0 rgba(45, 49, 66, 0.12), 0 24px 60px rgba(45, 49, 66, 0.22);
+  overflow: hidden;
+  transform-origin: 50% 0;
+  animation: cmdk-pop 220ms cubic-bezier(.2, .9, .3, 1.25);
+}
+@keyframes cmdk-fade { from { opacity: 0; } }
+@keyframes cmdk-pop { from { opacity: 0; transform: translateY(-8px) scale(.97) rotate(-.4deg); } }
+
+.cmdk-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 8px; }
+.cmdk-search-ico { color: #6965db; flex: none; }
+.cmdk-input {
+  flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
+  font: 500 17px/1.3 var(--font-ui, system-ui); color: #2d3142;
+}
+.cmdk-input::placeholder { color: #9aa1ad; }
+.cmdk-scope {
+  flex: none; font: 600 11px/1 var(--font-ui, system-ui); color: #6965db; background: #f0effc;
+  border-radius: 999px; padding: 5px 9px; letter-spacing: .02em;
+}
+.cmdk-esc, .cmdk kbd {
+  font: 600 10.5px/1 var(--font-ui, system-ui); background: #f4f4f8; border: 1px solid #dedfe8;
+  border-bottom-width: 2px; border-radius: 5px; padding: 3px 6px; color: #4f5d75;
+}
+.cmdk-esc { flex: none; text-transform: uppercase; letter-spacing: .04em; }
+.cmdk-rule { display: block; width: calc(100% - 24px); height: 6px; margin: 0 12px; }
+.cmdk-rule path { fill: none; stroke: #6965db; stroke-width: 1.6; stroke-linecap: round; opacity: .55;
+  stroke-dasharray: 640; stroke-dashoffset: 640; animation: cmdk-draw 420ms 60ms ease-out forwards; }
+@keyframes cmdk-draw { to { stroke-dashoffset: 0; } }
+
+.cmdk-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 8px 8px; scroll-padding: 28px 0 8px; }
+.cmdk-group {
+  position: sticky; top: -6px; z-index: 1; background: #fff;
+  font: 600 10.5px/1 var(--font-ui, system-ui); text-transform: uppercase; letter-spacing: .08em;
+  color: #7a8399; padding: 12px 10px 6px;
+}
+.cmdk-row {
+  position: relative; display: flex; align-items: center; gap: 12px;
+  padding: 8px 10px; border-radius: 10px; cursor: pointer; isolation: isolate;
+}
+.cmdk-row::before {
+  /* highlighter swash behind the active row */
+  content: ""; position: absolute; inset: 1px 0; z-index: -1;
+  background: #f0effc; border: 1.5px solid #6965db;
+  border-radius: 12px 6px 14px 7px / 7px 14px 6px 12px;
+  opacity: 0; transform: scaleX(.96);
+  transition: opacity 120ms ease, transform 160ms cubic-bezier(.2, .9, .3, 1.2);
+}
+.cmdk-row.active::before { opacity: 1; transform: none; }
+.cmdk-ico {
+  flex: none; width: 30px; height: 30px; display: grid; place-items: center;
+  color: #4f5d75; background: #f7f8fa; border: 1px solid #eceef1; border-radius: 8px;
+}
+.cmdk-row.active .cmdk-ico { color: #6965db; background: #fff; border-color: #d9d6f6; }
+.cmdk-ico svg { display: block; }
+.cmdk-thumb { width: 26px; height: 26px; display: grid; place-items: center; overflow: hidden; }
+.cmdk-thumb svg { width: 26px; height: 26px; }
+.cmdk-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cmdk-label { font: 500 13.5px/1.25 var(--font-ui, system-ui); color: #2d3142; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cmdk-label mark {
+  background: linear-gradient(transparent 58%, rgba(235, 108, 54, .32) 58%, rgba(235, 108, 54, .32) 92%, transparent 92%);
+  color: inherit; font-weight: 650; border-radius: 2px;
+}
+.cmdk-detail { font: 400 11.5px/1.2 var(--font-ui, system-ui); color: #7a8399; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cmdk-keys { flex: none; display: inline-flex; gap: 3px; }
+.cmdk-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 28px 12px 30px; color: #7a8399; font: 500 13px var(--font-ui, system-ui);
+}
+.cmdk-empty svg { color: #b9b6ee; }
+.cmdk-foot {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 9px 16px 11px; border-top: 1px dashed #e3e5ea;
+  font: 500 11.5px var(--font-ui, system-ui); color: #7a8399;
+}
+.cmdk-foot span { display: inline-flex; align-items: center; gap: 4px; }
+.cmdk-foot .cmdk-prefixes { margin-left: auto; gap: 5px; }
+.cmdk-foot b { font-weight: 700; color: #6965db; }
+.cmdk-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+@media (max-width: 640px) {
+  .cmdk-backdrop { padding: 12px 10px; }
+  .cmdk { max-height: calc(100dvh - 24px); }
+  .cmdk-foot .cmdk-prefixes { display: none; }
+  .cmdk-keys { display: none; }
+  .cmdk-input { font-size: 16px; } /* iOS: no zoom-on-focus */
+}
+
+/* landing pulse after a palette jump (fixed, over the canvas) */
+.cmdk-pulse {
+  position: fixed; z-index: 40; pointer-events: none;
+  border: 2px solid #6965db; border-radius: 16px 10px 18px 9px / 9px 18px 10px 16px;
+  box-shadow: 0 0 0 4px rgba(105, 101, 219, .16);
+  animation: cmdk-pulse 1s cubic-bezier(.2, .7, .3, 1) forwards;
+}
+.cmdk-pulse.still { animation: cmdk-pulse-still 1s linear forwards; }
+@keyframes cmdk-pulse {
+  0% { opacity: 0; transform: scale(1.25); }
+  30% { opacity: 1; transform: scale(1); }
+  70% { opacity: 1; }
+  100% { opacity: 0; transform: scale(1.04); }
+}
+@keyframes cmdk-pulse-still { 0%, 80% { opacity: 1; } 100% { opacity: 0; } }
+
+/* ---------------- minimap ---------------- */
+/* bottom-right, above the AI-chat launcher: the left edge belongs to the
+   style panel (any selection), the right panels hide the map while open */
+.minimap, .minimap-launch { position: fixed; right: 12px; bottom: 62px; z-index: 29; }
+.minimap {
+  padding: 4px; display: block;
+  transform-origin: 100% 100%;
+  animation: minimap-in 200ms cubic-bezier(.2, .9, .3, 1.15);
+}
+@keyframes minimap-in { from { opacity: 0; transform: scale(.9) translateY(6px); } }
+.minimap-canvas {
+  display: block; border-radius: 9px; cursor: crosshair; touch-action: none;
+  background:
+    radial-gradient(circle, #e3e5ea 0.8px, transparent 1px) 0 0 / 12px 12px,
+    #fbfbfd;
+}
+.minimap-canvas:focus-visible { outline: 2px solid #6965db; outline-offset: 2px; }
+.minimap-hide {
+  position: absolute; top: 8px; left: 8px; width: 22px; height: 22px;
+  display: grid; place-items: center; border: 1px solid var(--border); border-radius: 7px;
+  background: rgba(255, 255, 255, .92); color: #4f5d75; cursor: pointer;
+  opacity: 0; transition: opacity 120ms ease;
+}
+.minimap:hover .minimap-hide, .minimap:focus-within .minimap-hide, .minimap-hide:focus-visible { opacity: 1; }
+.minimap-hide:hover { color: #6965db; }
+.minimap-hide:focus-visible, .minimap-launch:focus-visible { outline: 2px solid #6965db; outline-offset: 2px; }
+.minimap-launch { color: #4f5d75; }
+@media (hover: none) { .minimap-hide { opacity: 1; } }
+/* below ~1000px the centred AI composer would run under it — small screens
+   (and short ones) get the board, not the map */
+@media (max-width: 1000px), (max-height: 600px) { .minimap, .minimap-launch { display: none; } }
+
+/* ---------------- cinematic Present ---------------- */
+.present-caption {
+  position: fixed; left: 28px; bottom: 96px; z-index: 60; pointer-events: none;
+  display: flex; flex-direction: column; gap: 2px; max-width: min(60vw, 520px);
+  color: #fff; text-shadow: 0 1px 2px rgba(20, 22, 32, .45);
+  padding: 10px 16px 12px; border-radius: 14px;
+  background: rgba(35, 37, 48, .72); backdrop-filter: blur(6px);
+  animation: present-caption 2.8s cubic-bezier(.2, .7, .3, 1) forwards;
+}
+.present-caption-n { font: 600 11px/1 var(--font-ui, system-ui); letter-spacing: .12em; opacity: .75; }
+.present-caption-n i { font-style: normal; margin: 0 3px; opacity: .6; }
+.present-caption-name {
+  font: 400 24px/1.15 Kalam, "Segoe Print", "Bradley Hand", cursive;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.present-caption-rule { width: 100%; height: 8px; }
+.present-caption-rule path { fill: none; stroke: #ffb38f; stroke-width: 2; stroke-linecap: round;
+  stroke-dasharray: 220; stroke-dashoffset: 220; animation: cmdk-draw 600ms 260ms ease-out forwards; }
+@keyframes present-caption {
+  0% { opacity: 0; transform: translateY(10px); }
+  14% { opacity: 1; transform: none; }
+  78% { opacity: 1; transform: none; }
+  100% { opacity: 0; transform: translateY(-4px); }
+}
+
+/* ---------------- context menu rows (were div+onClick) ---------------- */
+.ctx-menu .menu-row { width: 100%; border: 0; background: transparent; font: inherit; text-align: left; }
+.ctx-menu .menu-row:focus-visible { outline: 2px solid #6965db; outline-offset: -2px; background: var(--panel-2); }
+.ctx-menu .menu-row.danger { color: var(--danger); }
+.ctx-menu .menu-row .ico { display: inline-grid; place-items: center; }
+
+@media (prefers-reduced-motion: reduce) {
+  .cmdk-backdrop, .cmdk, .minimap { animation: none; }
+  .cmdk-rule path, .present-caption-rule path { animation: none; stroke-dashoffset: 0; }
+  .cmdk-row::before { transition: none; transform: none; }
+  .present-caption { animation: present-caption-still 2.8s linear forwards; }
+  @keyframes present-caption-still { 0%, 85% { opacity: 1; } 100% { opacity: 0; } }
+}
+
+/* the canvas drifts during a slide change — keep the stage behind it white */
+.editor.presenting .editor-canvas { background: #fff; }

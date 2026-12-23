@@ -151,8 +151,13 @@ def test_image_href_only_accepts_data_urls():
     assert nodes[0]["imageHref"].startswith("data:image/")
 
 
-def test_bad_shapes_still_rejected():
+def test_unreadable_nodes_are_rejected_but_edges_are_optional():
     with pytest.raises(AIBadOutput):
         normalize({"nodes": "nope", "edges": []})
-    with pytest.raises(AIBadOutput):
-        normalize({"nodes": [], "edges": "nope"})
+    nodes, edges = normalize({"nodes": [base_node()], "edges": "nope"})
+    assert len(nodes) == 1 and edges == []
+
+
+def test_rotation_and_text_elements_survive():
+    nodes, _ = normalize({"nodes": [base_node(kind="text", rotation=45)], "edges": []})
+    assert nodes[0]["kind"] == "text" and nodes[0]["rotation"] == 45

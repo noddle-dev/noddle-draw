@@ -588,6 +588,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const clone = layer.cloneNode(true) as Element;
       clone.setAttribute("id", "noddle-diagram-baked");
       clone.querySelectorAll("[data-editor-only]").forEach((el) => el.remove());
+      // A save landing mid ink-replay: its masks live in the editor-only group
+      // just removed, so a reference to one would dangle in the stored SVG.
+      clone.querySelectorAll('[mask^="url(#ink-mask-"]').forEach((el) => el.removeAttribute("mask"));
       // Flow-style dash patterns live in CSS — CSS never travels with
       // serialized markup, so bake them inline for export/preview parity,
       // honoring each edge's intensity (from the data attr EdgeView emits).

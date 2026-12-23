@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from app.api.collab import push_to_room
+from app.domain.ids import clean_color
 from app.domain.models import Comment, DocumentMeta
 from app.services.auth import can
 from app.services.comments import (
@@ -136,7 +137,7 @@ async def create_comment(
 ) -> CommentsOut:
     _require("view", doc_id, documents)
     author_name = (body.guest_name or "Guest").strip()[:40] or "Guest"
-    author_color = (body.guest_color or "#9aa1ad").strip()[:16] or "#9aa1ad"
+    author_color = clean_color(body.guest_color, "#9aa1ad")
     try:
         service.add(
             doc_id,

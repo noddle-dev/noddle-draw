@@ -16,7 +16,9 @@ stay untouched.
 """
 from __future__ import annotations
 
+import functools
 import json
+import threading
 from dataclasses import asdict
 from pathlib import Path
 
@@ -32,6 +34,19 @@ _META_FIELDS = {f for f in DocumentMeta.__dataclass_fields__}
 _COMMENT_FIELDS = {f for f in Comment.__dataclass_fields__}
 
 
+def _serialized(fn):
+    """Hold the repository lock across a whole read-modify-write. The atomic
+    write alone only prevents torn files: two requests that both loaded the
+    index before either saved it dropped one of the two boards."""
+
+    @functools.wraps(fn)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return locked
+
+
 class FileDocumentRepository:
     """Concrete adapter implementing the ``DocumentRepository``,
     ``CommentRepository`` AND ``VersionRepository`` ports (comments live in a
@@ -39,6 +54,7 @@ class FileDocumentRepository:
     sidecar; version snapshots live under ``versions/{id}/{vid}.json``)."""
 
     def __init__(self, storage_dir: Path) -> None:
+        self._lock = threading.RLock()
         self._dir = Path(storage_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
         self._index = self._dir / "index.json"
@@ -90,6 +106,7 @@ class FileDocumentRepository:
         return DocumentMeta(**{k: v for k, v in m.items() if k in _META_FIELDS})
 
     # ---- documents ----------------------------------------------------------
+    @_serialized
     def save(self, doc: Document) -> None:
         atomic_write_text(self._doc_path(doc.meta.id), doc.svg)
         dpath = self._diagram_path(doc.meta.id)
@@ -132,6 +149,7 @@ class FileDocumentRepository:
             self._meta_from(docs[d]) for d in doc_ids if d in docs
         ]
 
+    @_serialized
     def delete(self, doc_id: str) -> None:
         if not is_valid_id(doc_id):
             return
@@ -194,6 +212,7 @@ class FileDocumentRepository:
                 continue
         return out
 
+    @_serialized
     def save_comment(self, comment: Comment) -> None:
         items = self._load_comments(comment.doc_id)
         record = asdict(comment)
@@ -205,6 +224,7 @@ class FileDocumentRepository:
             items.append(record)
         self._write_comments(comment.doc_id, items)
 
+    @_serialized
     def delete_comments(self, doc_id: str, comment_ids: list[str]) -> None:
         if not is_valid_id(doc_id):
             return

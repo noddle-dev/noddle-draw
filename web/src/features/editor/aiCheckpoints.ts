@@ -115,6 +115,17 @@ export function recordAiCheckpoint(
   return cp.id;
 }
 
+/** Ids a checkpoint ADDED or CHANGED (deletions excluded — nothing left to
+ * highlight). Drives the "AI edits ink in" shimmer. */
+export function checkpointTouched(docId: string | null, id: string): { nodeIds: string[]; edgeIds: string[] } {
+  const cp = (stacks.get(docId ?? "__scratch__") ?? []).find((c) => c.id === id);
+  if (!cp) return { nodeIds: [], edgeIds: [] };
+  return {
+    nodeIds: cp.diff.nodes.filter((n) => n.after).map((n) => n.id),
+    edgeIds: cp.diff.edges.filter((e) => e.after).map((e) => e.id),
+  };
+}
+
 /** How many objects a checkpoint's diff touches (for the chat status line). */
 export function checkpointSize(diff: Diff): number {
   return diff.nodes.length + diff.edges.length;

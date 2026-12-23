@@ -17,7 +17,8 @@ import { commitHistoryNow } from "../../state/diagramHistory";
 import { useDiagramStore } from "../../state/diagramStore";
 import { useEditorStore } from "../../state/editorStore";
 import { usePagesStore } from "../../state/pagesStore";
-import { recordAiCheckpoint, rollbackAiCheckpoint } from "./aiCheckpoints";
+import { checkpointTouched, recordAiCheckpoint, rollbackAiCheckpoint } from "./aiCheckpoints";
+import { inkAiEdit } from "../ai/inkStore";
 
 function errText(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
@@ -289,6 +290,16 @@ async function drain(): Promise<void> {
           // question in edit mode — nothing touches the board.
           useAppStore.getState().pushChat(item.docId, { who: "ai", text: res.message });
         } else {
+          // The user may have opened ANOTHER BOARD while the model worked.
+          // Page ids repeat across boards ("p1"), so the page check below
+          // alone let board A's result be merged over board B's shapes.
+          if (item.docId !== useEditorStore.getState().docId) {
+            useAppStore.getState().pushChat(item.docId, {
+              who: "ai",
+              text: "Done, but you opened another board while I was working — I dropped the result so nothing else was edited. Come back and ask again.",
+            });
+            continue;
+          }
           // The user may have switched pages WHILE the model worked — applying
           // now would overwrite the newly active page with page-A content.
           if (item.pageId !== usePagesStore.getState().activeId) {
@@ -309,6 +320,9 @@ async function drain(): Promise<void> {
           if (checkpointId) {
             useDiagramStore.getState().loadDiagram(merged.nodes, merged.edges);
             commitHistoryNow();
+            // Ink in what the AI touched — here and for everyone in the room.
+            const touched = checkpointTouched(item.docId, checkpointId);
+            inkAiEdit(item.pageId, touched.nodeIds, touched.edgeIds);
           }
           useAppStore.getState().pushChat(item.docId, {
             who: "ai",

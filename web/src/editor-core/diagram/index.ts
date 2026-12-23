@@ -11,3 +11,5 @@ export * from "./mermaid";
 export * from "./fragment";
 export * from "./freedraw";
 export * from "./semantics";
+export * from "./inkOrder";
+export * from "./impact";

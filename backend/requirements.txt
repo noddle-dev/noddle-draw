@@ -1,6 +1,7 @@
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-python-multipart==0.0.20
+fastapi==0.168.4
+starlette==1.11.2  # pinned on its own: FastAPI only sets a lower bound
+uvicorn[standard]==0.58.0
+python-multipart==0.0.37
 # Hardened XML parsing for untrusted uploads (SVG sanitizer + draw.io import):
 # rejects DOCTYPE/entity declarations, blocking billion-laughs expansion bombs.
 defusedxml==0.7.1

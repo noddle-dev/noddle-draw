@@ -55,19 +55,33 @@ export function savePngScale(scale: number): void {
 }
 
 // Browser canvas limits. Desktop Chrome/Edge/Firefox allow ~16384 px per side
-// and ~268M px total area; Safari (especially iOS) is stricter. We clamp the
-// export scale to these so a large board at 4× doesn't silently produce nothing,
-// and svgToPngBlob()'s null-guard reports anything a stricter browser still rejects.
-const MAX_CANVAS_SIDE = 16384;
+// and ~268M px total area. Safari (iOS above all) refuses anything past ~16.7M
+// pixels, so an export that comes back empty is retried once at SAFE_AREA.
+const MAX_CANVAS_SIDE = 16_000;
 const MAX_CANVAS_AREA = 268_000_000;
+const SAFE_CANVAS_AREA = 16_000_000;
 
-/** Largest scale ≤ requested whose canvas stays within the browser limits,
- * never below 1× (a normal export should still be attempted — if even that
- * overflows, svgToPngBlob resolves null and the caller surfaces an error). */
-function fitPngScale(w: number, h: number, requested: number): number {
-  const maxBySide = MAX_CANVAS_SIDE / Math.max(w, h);
-  const maxByArea = Math.sqrt(MAX_CANVAS_AREA / (w * h));
-  return Math.min(requested, Math.max(1, Math.min(maxBySide, maxByArea)));
+/** Largest scale ≤ requested whose canvas stays within the limits. It may drop
+ * below 1×: a smaller picture of a huge board beats no picture at all. */
+export function fitPngScale(w: number, h: number, requested: number, maxArea = MAX_CANVAS_AREA): number {
+  const maxBySide = MAX_CANVAS_SIDE / Math.max(w, h, 1);
+  const maxByArea = Math.sqrt(maxArea / Math.max(w * h, 1));
+  return Math.min(requested, maxBySide, maxByArea);
+}
+
+/** Rasterize at the requested scale, stepping down to what every browser can
+ * allocate. `scale` in the result is the one actually used. */
+async function boardToPng(
+  svg: string,
+  w: number,
+  h: number,
+  requested: number,
+): Promise<{ blob: Blob | null; scale: number }> {
+  const scale = fitPngScale(w, h, requested);
+  const blob = await svgToPngBlob(svg, w, h, scale);
+  const safe = fitPngScale(w, h, requested, SAFE_CANVAS_AREA);
+  if (blob || safe >= scale) return { blob, scale };
+  return { blob: await svgToPngBlob(svg, w, h, safe), scale: safe };
 }
 
 /** Rasterize a board SVG string to a PNG blob at `scale`. Resolves null on any
@@ -138,8 +152,7 @@ export function copyPngToClipboard(): void {
     st.setStatus("This browser can't copy images — use Export → PNG.", "error");
     return;
   }
-  const scale = fitPngScale(w, h, loadPngScale());
-  const blob = svgToPngBlob(svg, w, h, scale).then((b) => {
+  const blob = boardToPng(svg, w, h, loadPngScale()).then(({ blob: b }) => {
     if (!b) throw new Error("rasterize failed");
     return b;
   });
@@ -170,8 +183,7 @@ export function useExport() {
     if (!svg) return;
     const { w, h } = boxOf(svg, st.artboard.w, st.artboard.h);
     const requested = normalizePngScale(scale ?? loadPngScale());
-    const s = fitPngScale(w, h, requested);
-    const blob = await svgToPngBlob(svg, w, h, s);
+    const { blob, scale: s } = await boardToPng(svg, w, h, requested);
     if (!blob) {
       useEditorStore
         .getState()
@@ -186,7 +198,7 @@ export function useExport() {
       useEditorStore
         .getState()
         .setStatus(
-          `Exported PNG at ${s.toFixed(1)}× — ${requested}× exceeds this browser's canvas limit.`,
+          `Exported PNG at ${s.toFixed(s < 1 ? 2 : 1)}× — ${requested}× exceeds this browser's canvas limit.`,
           "ok",
         );
     }
@@ -212,27 +224,27 @@ export function useExport() {
       let n = 0;
       let failed = 0;
       let clamped = false;
-      for (const p of pages) {
-        usePagesStore.getState().switchPage(p.id);
-        await twoFrames();
-        const st = useEditorStore.getState();
-        const svg = st.currentBoardSvg();
-        if (!svg) continue;
-        const { w, h } = st.artboard;
-        const s = fitPngScale(w, h, requested);
-        if (s < requested) clamped = true;
-        const blob = await svgToPngBlob(svg, w, h, s);
-        if (blob) {
+      try {
+        for (const p of pages) {
+          usePagesStore.getState().switchPage(p.id);
+          await twoFrames();
+          const st = useEditorStore.getState();
+          const svg = st.currentBoardSvg();
+          if (!svg) continue;
+          const { w, h } = boxOf(svg, st.artboard.w, st.artboard.h);
+          const { blob, scale: s } = await boardToPng(svg, w, h, requested);
+          if (!blob) {
+            failed += 1;
+            continue;
+          }
+          if (s < requested) clamped = true;
           n += 1;
-          download(
-            blob,
-            `${st.docId || "board"}-${String(n).padStart(2, "0")}.png`,
-          );
-        } else {
-          failed += 1;
+          download(blob, `${st.docId || "board"}-${String(n).padStart(2, "0")}.png`);
         }
+      } finally {
+        // never strand the user on the last exported page
+        if (original) usePagesStore.getState().switchPage(original);
       }
-      if (original) usePagesStore.getState().switchPage(original);
       let msg = `Exported ${n} page(s) as PNG`;
       if (failed) msg += `; ${failed} skipped (too large or external refs)`;
       else if (clamped) msg += " (some capped to fit the canvas limit)";

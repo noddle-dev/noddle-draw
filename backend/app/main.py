@@ -22,6 +22,8 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.ai import router as ai_router
+from app.api.body_limit import BodyLimitMiddleware
+from app.api.client_address import ClientAddressMiddleware
 from app.api.collab import router as collab_router
 from app.api.comments import router as comments_router
 from app.api.documents import router as documents_router
@@ -77,6 +79,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Noddle Board", version="0.1.0")
 
+    app.add_middleware(BodyLimitMiddleware)
+
     # Railway's edge does not compress responses — the SPA bundle and board
     # JSON payloads need it. WebSocket routes are untouched by this middleware.
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -100,18 +104,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ],
     )
 
-    # Clickjacking guard: the app may only be framed through the dedicated
-    # read-only /embed/{id} route (which any site may iframe); every other
-    # HTML response is locked to same-origin framing.
+    # Clickjacking guard + baseline security headers. The app may only be
+    # framed through the dedicated read-only /embed/{id} route (which any site
+    # may iframe); every other HTML response is locked to same-origin framing.
     @app.middleware("http")
-    async def _frame_headers(request, call_next):  # type: ignore[no-untyped-def]
+    async def _security_headers(request, call_next):  # type: ignore[no-untyped-def]
         response = await call_next(request)
         if request.url.path.startswith("/embed/"):
             response.headers["Content-Security-Policy"] = "frame-ancestors *"
         elif "text/html" in response.headers.get("content-type", ""):
             response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
             response.headers["X-Frame-Options"] = "SAMEORIGIN"
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        # The board URL is the capability: other sites only ever see the origin.
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        # HSTS only when the request really arrived over https
+        # (ClientAddressMiddleware sets the scheme), so plain-http local use is
+        # never pinned.
+        if request.url.scheme == "https":
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         return response
+
+    # Added last = outermost: everything below sees the real address and scheme.
+    app.add_middleware(ClientAddressMiddleware, trust_real_ip=settings.trust_x_real_ip)
 
     # ---- composition root: wire the repository into the services ----------
     # Postgres when DATABASE_URL is set and reachable, else the file adapter.
@@ -189,7 +204,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # (cookieless, privacy-friendly) Plausible snippet is injected before
         # </head> — operator opt-in, absent by default like every integration.
         # NOTE: this loads an external script, which works because the only CSP
-        # we set is `frame-ancestors` (see _frame_headers). If a `script-src`/
+        # we set is `frame-ancestors` (see _security_headers). If a `script-src`/
         # `connect-src` policy is ever added, allowlist the Plausible host there
         # or analytics will silently fail to load/report.
         # Values are operator-supplied env, but escaped anyway so an odd domain

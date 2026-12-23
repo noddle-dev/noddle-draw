@@ -39,8 +39,8 @@ from app.services.preview_fit import fit_svg_to_content
 _MAX_UPLOAD_BYTES = 8_000_000
 
 
-async def _read_capped(file: UploadFile) -> str:
-    raw = await file.read()
+def _read_capped(file: UploadFile) -> str:
+    raw = file.file.read(_MAX_UPLOAD_BYTES + 1)
     if len(raw) > _MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="File is too large (8MB limit).")
     return raw.decode("utf-8", errors="replace")
@@ -78,12 +78,12 @@ def _guard(action: str, meta: DocumentMeta) -> None:
 
 
 @router.post("")
-async def upload_document(
+def upload_document(  # sync: parsing runs on the threadpool, never on the event loop
     file: UploadFile = File(...),
     service: DocumentService = Depends(get_service),
     audit=Depends(get_audit),
 ) -> DocMeta:
-    raw = await _read_capped(file)
+    raw = _read_capped(file)
     try:
         meta = service.create(raw, file.filename)
     except InvalidSvg as e:
@@ -123,7 +123,7 @@ def create_document(
 
 
 @router.post("/import")
-async def import_document(
+def import_document(  # sync, as above
     file: UploadFile = File(...),
     service: DocumentService = Depends(get_service),
     audit=Depends(get_audit),
@@ -135,7 +135,7 @@ async def import_document(
     handled client-side through the existing text→diagram AI path; ``.vsdx``
     is a spike (docs/spikes). A preview SVG is baked so exports aren't blank
     before the first open+save."""
-    raw = await _read_capped(file)
+    raw = _read_capped(file)
     name = (file.filename or "Imported board").rsplit(".", 1)[0][:120]
     if "<mxfile" not in raw and "<mxGraphModel" not in raw:
         raise HTTPException(
@@ -232,9 +232,10 @@ def patch_document(
         existing = service.get(doc_id)
     except DocumentNotFound:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    # Guard first: an empty patch would otherwise echo a dark board's metadata.
+    _guard("edit", existing.meta)
     if "name" not in body.model_fields_set or body.name is None:
         return DocMeta.from_domain(existing.meta)
-    _guard("edit", existing.meta)
     meta = service.update_meta(doc_id, name=body.name)
     return DocMeta.from_domain(meta)
 

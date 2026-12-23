@@ -50,6 +50,13 @@ class Settings:
 
     storage_dir: Path = field(default_factory=lambda: BACKEND_ROOT / "storage")
     allowed_origins: list[str] = field(default_factory=_default_origins)
+    # Is the app behind an edge that OVERWRITES X-Real-IP with the caller's
+    # address? True on Railway; other hosts opt in. Anywhere else the header is
+    # the caller's own claim and would defeat every per-address limit.
+    trust_x_real_ip: bool = field(
+        default_factory=lambda: bool(os.environ.get("RAILWAY_ENVIRONMENT_ID"))
+        or os.environ.get("NODDLE_TRUST_X_REAL_IP", "").strip() == "1"
+    )
     # Optional privacy-friendly analytics: set PLAUSIBLE_DOMAIN (e.g.
     # "draw.noddle.dev") and the served SPA shell gets the Plausible snippet.
     # PLAUSIBLE_SRC overrides the script host for self-hosted Plausible.

@@ -34,9 +34,13 @@ import {
   type SelectionOverlayHandle,
 } from "./SelectionOverlay";
 import { useTextEdit } from "./useTextEdit";
+import { InkReplayHud } from "./InkReplayHud";
+import { XrayPanel } from "../xray";
+import { isInkReplayPlaying, playInkReplay } from "./inkReplay";
 import { panState } from "../../state/panState";
 import { DiagramLayer } from "../diagram";
 import { beginNodeTextEdit } from "../diagram/nodeTextEdit";
+import { pulseEdgeEnd, snapPulse } from "../diagram/tactile";
 import { mintEdgeId } from "../diagram/ConnectionPorts";
 import { groupSelected, ungroupSelected } from "../../state/grouping";
 import { arrangeSelection, copyStyles, flipSelection, hasCopiedStyles, pasteStyles } from "../../state/arrange";
@@ -57,6 +61,8 @@ export function Canvas() {
   const overlayApiRef = useRef<SelectionOverlayHandle>(null);
 
   const dragRef = useRef<DragHandlers | null>(null);
+  /** pointerId that started the current canvas gesture (null = none). */
+  const activePointerRef = useRef<number | null>(null);
   const spaceDownRef = useRef(false);
 
   const artboard = useEditorStore((s) => s.artboard);
@@ -501,11 +507,14 @@ export function Canvas() {
       stage.setPointerCapture(e.pointerId);
       const p0 = screenToContent(content, e.clientX, e.clientY);
       let edgeId: string | null = null;
+      let engaged: string | null = null; // magnet target (snap pulse on engage)
       const targetOf = (ev: PointerEvent): Attachment => {
         const p = screenToContent(content, ev.clientX, ev.clientY);
         const hit = snapConnect(useDiagramStore.getState().nodes, p, undefined, 1 / (s().cam.z || 1));
         // Magnet feedback (Excalidraw): outline the shape the head will bind to.
         s().setBindHint(hit ? { nodeId: hit.nodeId, rel: hit.portRel ?? undefined } : null);
+        if (hit && hit.nodeId !== engaged) snapPulse(hit.point);
+        engaged = hit?.nodeId ?? null;
         if (!hit) return { kind: "free", point: p };
         return hit.portRel
           ? { kind: "port", nodeId: hit.nodeId, rel: hit.portRel }
@@ -539,12 +548,80 @@ export function Canvas() {
           s().setBindHint(null);
           if (!edgeId) return;
           useDiagramStore.getState().setDiagramSelection([edgeId]);
+          if (engaged) pulseEdgeEnd(edgeId, "target");
           s().finishToolUse();
         },
       };
     };
 
+    // ---- two-finger pinch / pan (touch) ----
+    // Touch pointers are tracked BEFORE any other routing: the second finger
+    // ends whatever the first one started (marquee, shape drag via a
+    // synthetic pointercancel) and the pair zooms around its midpoint while
+    // the midpoint's travel pans — Excalidraw/Figma mobile behaviour. Before
+    // this, a pinch on a phone started a second marquee and never zoomed.
+    const touches = new Map<number, { x: number; y: number }>();
+    let pinch: { dist: number; mx: number; my: number } | null = null;
+    // Synthetic pointercancel we fire at OTHER owners (NodeView drags) — our
+    // own up-handler must not treat it as a finger lifting.
+    let cancelling = false;
+    const cancelOther = (pointerId: number) => {
+      cancelling = true;
+      try {
+        window.dispatchEvent(new PointerEvent("pointercancel", { pointerId, pointerType: "touch" }));
+      } finally {
+        cancelling = false;
+      }
+    };
+    const pinchMetrics = () => {
+      const [a, b] = [...touches.values()];
+      return { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+    };
+    const trackTouch = (e: PointerEvent): boolean => {
+      if (e.pointerType !== "touch") return false;
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size !== 2) return false;
+      if (dragRef.current) {
+        const firstId = activePointerRef.current;
+        dragRef.current = null;
+        if (marqueeRef.current) marqueeRef.current.style.display = "none";
+        if (firstId != null) cancelOther(firstId);
+      } else {
+        // the first finger may be dragging a shape (NodeView owns that drag)
+        for (const id of touches.keys()) {
+          if (id !== e.pointerId) cancelOther(id);
+        }
+      }
+      activePointerRef.current = null;
+      pinch = pinchMetrics();
+      return true;
+    };
+    const movePinch = (e: PointerEvent): boolean => {
+      if (!pinch || !touches.has(e.pointerId)) return false;
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const m = pinchMetrics();
+      const cam = s().cam;
+      s().setCam({ ...cam, x: cam.x + (m.mx - pinch.mx), y: cam.y + (m.my - pinch.my) });
+      if (Math.abs(m.dist / pinch.dist - 1) > 0.002) s().zoomBy(m.dist / pinch.dist, m.mx, m.my);
+      pinch = m;
+      return true;
+    };
+    const endTouch = (e: PointerEvent): boolean => {
+      if (!touches.delete(e.pointerId)) return false;
+      if (pinch && touches.size < 2) {
+        pinch = null;
+        return true; // the lifted finger never resumes a single-finger gesture
+      }
+      return !!pinch;
+    };
+
     const onPointerDown = (e: PointerEvent) => {
+      if (trackTouch(e)) {
+        e.stopPropagation();
+        return;
+      }
+      if (pinch) return; // a third finger while pinching
+      activePointerRef.current = e.pointerId;
       if (useAppStore.getState().presenting) {
         e.stopPropagation(); // presentation gestures never reach editable shapes
         if (e.button === 0 && s().tool === "laser" && !spaceDownRef.current) startLaser(e);
@@ -624,8 +701,18 @@ export function Canvas() {
       }
     };
 
-    const onPointerMove = (e: PointerEvent) => dragRef.current?.move(e);
+    // Only the pointer that STARTED the gesture drives it — a second finger
+    // or a stray pen hover must not feed the drag.
+    const ownsGesture = (e: PointerEvent) =>
+      activePointerRef.current == null || e.pointerId === activePointerRef.current;
+    const onPointerMove = (e: PointerEvent) => {
+      if (movePinch(e)) return;
+      if (ownsGesture(e)) dragRef.current?.move(e);
+    };
     const onPointerUp = (e: PointerEvent) => {
+      if (cancelling) return;
+      if (endTouch(e) || !ownsGesture(e)) return;
+      activePointerRef.current = null;
       if (dragRef.current) {
         dragRef.current.up(e);
         dragRef.current = null;
@@ -685,6 +772,9 @@ export function Canvas() {
     stage.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
+    // A cancelled touch (OS gesture, palm rejection) ends the gesture like an
+    // up — it used to leave dragRef armed, so the next move resumed it.
+    window.addEventListener("pointercancel", onPointerUp);
     host.addEventListener("wheel", onWheel, { passive: false });
     stage.addEventListener("dblclick", onDblClick);
 
@@ -692,6 +782,7 @@ export function Canvas() {
       stage.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
       host.removeEventListener("wheel", onWheel);
       stage.removeEventListener("dblclick", onDblClick);
     };
@@ -715,6 +806,20 @@ export function Canvas() {
       );
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      // ⇧R — Ink replay (view-only, so it also works in Present, embeds and
+      // on view-only boards). With exactly ONE shape selected, a capital R
+      // keeps starting type-to-edit instead (Lucid habit wins there).
+      // While playing, inkReplay's own capture listener handles ⇧R / Esc.
+      if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && e.code === "KeyR" && !e.repeat &&
+          !typingInField() && !isInkReplayPlaying()) {
+        const ds = useDiagramStore.getState();
+        const soloNode = ds.diagramSelection.length === 1 && !!ds.nodes[ds.diagramSelection[0]];
+        if (useAppStore.getState().presenting || !soloNode) {
+          e.preventDefault();
+          playInkReplay();
+          return;
+        }
+      }
       if (useAppStore.getState().presenting) return;
       if (e.code === "Space") {
         spaceDownRef.current = true;
@@ -861,7 +966,7 @@ export function Canvas() {
         s().setTool("select");
       } else if (e.key === "h") {
         s().setTool("pan");
-      } else if (e.key === "k") {
+      } else if (e.key === "k" && !e.metaKey && !e.ctrlKey) {
         s().setTool("laser");
       } else if (e.key === "a") {
         // Arrow tool — the ONLY mode where shape borders/ports draw connectors.
@@ -949,6 +1054,8 @@ export function Canvas() {
       )}
 
       <ZoomWidget />
+      <InkReplayHud />
+      <XrayPanel />
     </section>
   );
 }

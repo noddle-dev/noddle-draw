@@ -1,0 +1,179 @@
+/* ==========================================================================
+   generate.css — the "New with AI" screen
+     1. Paper → editor morph (View Transitions, shared/viewTransition.ts)
+     2. Drafting table (waiting → the real board → hand-over)
+     3. Reference image, staged sketches, upload history
+   Motion is transform/opacity/stroke-dashoffset only and is switched off under
+   prefers-reduced-motion at the bottom.
+   ========================================================================== */
+
+:root { --live-ease: cubic-bezier(.2, .8, .2, 1); }
+
+/* ---- 1. paper → editor morph ------------------------------------------------ */
+html.vt-board-morph .editor .editor-canvas { view-transition-name: board-morph; }
+html.vt-board-morph::view-transition-group(board-morph) {
+  animation-duration: .52s;
+  animation-timing-function: cubic-bezier(.2, .85, .25, 1);
+  border-radius: 14px;
+  overflow: hidden;
+}
+html.vt-board-morph::view-transition-old(board-morph),
+html.vt-board-morph::view-transition-new(board-morph) {
+  height: 100%; object-fit: cover; object-position: 50% 50%;
+}
+html.vt-board-morph::view-transition-old(board-morph) { animation: vtMorphOut .3s ease both; }
+html.vt-board-morph::view-transition-new(board-morph) { animation: vtMorphIn .42s ease .08s both; }
+html.vt-board-morph::view-transition-old(root) { animation: vtMorphOut .26s ease both; }
+html.vt-board-morph::view-transition-new(root) { animation: vtMorphIn .34s ease .14s both; }
+@keyframes vtMorphOut { to { opacity: 0; } }
+@keyframes vtMorphIn { from { opacity: 0; } }
+
+.vt-morph-src .draft-tag { visibility: hidden; }
+
+/* ---- 2. the drafting table --------------------------------------- */
+.draft-overlay { z-index: 90; background: rgba(240, 241, 246, .8); }
+.draft-card {
+  width: min(640px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; padding: 12px; outline: none;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 22px; box-shadow: var(--shadow-pop);
+  animation: draftIn .38s var(--live-ease) both;
+}
+@keyframes draftIn { from { opacity: 0; transform: translateY(10px) scale(.985); } }
+.draft-paper {
+  position: relative; aspect-ratio: 520 / 270; border-radius: 14px; overflow: hidden;
+  border: 1px solid rgba(45, 49, 66, .07);
+  background:
+    linear-gradient(rgba(105, 101, 219, .07) 1px, transparent 1px) 0 0 / 22px 22px,
+    linear-gradient(90deg, rgba(105, 101, 219, .07) 1px, transparent 1px) 0 0 / 22px 22px,
+    #fffdf8;
+}
+.draft-sketch { display: block; width: 100%; height: 100%; transition: opacity .6s ease; }
+.draft-sketch.fading { opacity: 0; }
+.draft-stroke {
+  stroke-dasharray: 1; stroke-dashoffset: 1; fill-opacity: 0;
+  transition: stroke-dashoffset .5s cubic-bezier(.4, 0, .2, 1), fill-opacity .4s ease .3s;
+}
+.draft-stroke.on { stroke-dashoffset: 0; fill-opacity: 1; }
+.draft-pencil { transition: transform .5s cubic-bezier(.4, 0, .2, 1); }
+.draft-tag {
+  position: absolute; left: 10px; bottom: 8px; padding: 1px 8px; border-radius: 8px;
+  font-family: "Kalam", cursive; font-size: 13px; color: var(--muted); background: rgba(255, 253, 248, .9);
+}
+.draft-result { position: absolute; inset: 0; display: grid; place-items: center; animation: fadeIn .3s ease both; }
+.draft-result-svg.inked .mini-node {
+  opacity: 0; transform-box: fill-box; transform-origin: center;
+  animation: draftPop .42s cubic-bezier(.2, .9, .3, 1.25) forwards;
+  animation-delay: calc(var(--i, 0) * 26ms);
+}
+.draft-result-svg.inked .mini-edge {
+  opacity: 0;
+  animation: fadeIn .4s ease forwards;
+  animation-delay: calc(var(--nodes, 0) * 26ms + var(--i, 0) * 18ms);
+}
+@keyframes draftPop { from { opacity: 0; transform: scale(.6); } to { opacity: 1; transform: none; } }
+
+.draft-status { padding: 14px 8px 4px; }
+.draft-title-row { display: flex; align-items: center; gap: 10px; }
+.draft-title-row h2 { flex: 1; margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.01em; color: var(--text); }
+.draft-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
+.draft-dot.live { animation: draftPulse 1.4s ease-in-out infinite; }
+.draft-dot.done { background: var(--ok, #16a34a); }
+@keyframes draftPulse { 50% { transform: scale(1.5); opacity: .45; } }
+.draft-clock {
+  flex: none; padding: 2px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+  font-variant-numeric: tabular-nums; color: var(--muted); background: var(--panel-2);
+}
+.draft-detail { margin: 6px 0 12px; font-size: 13px; line-height: 1.5; color: var(--muted); }
+.draft-steps { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--faint); }
+.draft-steps li { display: inline-flex; align-items: center; gap: 6px; }
+.draft-steps li::before {
+  content: ""; flex: none; width: 12px; height: 12px; box-sizing: border-box; border-radius: 50%; border: 1.5px solid currentColor;
+}
+.draft-steps li.done { color: var(--text-2); }
+.draft-steps li.done::before {
+  border-color: var(--ok, #16a34a);
+  background: var(--ok, #16a34a) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3.2 6.2l1.9 1.9 3.7-4' fill='none' stroke='white' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 100% no-repeat;
+}
+.draft-steps li.now { color: var(--accent-deep); font-weight: 600; }
+.draft-steps li.now::before { border-right-color: transparent; animation: spin .9s linear infinite; }
+.draft-foot { display: flex; align-items: center; gap: 12px; margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border); }
+.draft-note { flex: 1; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.gen-notice { margin: 0 0 14px; font-size: 13px; line-height: 1.5; text-align: center; color: var(--muted); }
+
+/* ---- 3. reference image, staged sketches, history */
+.gen-card-foot { gap: 10px; flex-wrap: wrap; }
+/* Reference-image chip in the Describe-in-text card */
+.gen-ref-preview {
+  display: flex; align-items: center; gap: 10px; margin-top: 8px;
+  padding: 6px 8px; border: 1px solid var(--border-faint); border-radius: 8px;
+  background: var(--panel-2); font-size: 12px;
+}
+.gen-ref-preview img { height: 44px; border-radius: 6px; display: block; }
+.gen-ref-preview .rm {
+  margin-left: auto; border: none; background: none; cursor: pointer;
+  color: var(--muted); font-size: 13px; padding: 4px 6px;
+}
+.gen-attach { padding: 6px 8px; flex: none; }
+.gen-attach.on { color: var(--accent); }
+
+/* ---- sketch preview stage (picked images + enrichment prompt on the card) */
+.sketch-stage-grid { display: flex; flex-wrap: wrap; gap: 12px; }
+.sketch-stage-item {
+  position: relative; width: 148px; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--panel-2); overflow: hidden;
+}
+.sketch-stage-item img { display: block; width: 100%; height: 104px; object-fit: contain; background: #fff; }
+.sketch-stage-item .nm {
+  display: block; padding: 5px 8px; font-size: 11.5px; color: var(--text-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-top: 1px solid var(--border-faint);
+}
+.sketch-stage-item .rm {
+  position: absolute; top: 5px; right: 5px; width: 22px; height: 22px; border-radius: 50%;
+  border: 1px solid var(--border); background: var(--panel); color: var(--text-2);
+  font-size: 11px; line-height: 1; cursor: pointer;
+}
+.sketch-stage-item .rm:hover { border-color: var(--danger); color: var(--danger); }
+.sketch-stage-add {
+  width: 148px; min-height: 132px; border: 2px dashed #c9d3e6; border-radius: 12px;
+  background: transparent; color: var(--muted); cursor: pointer; font-size: 22px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+}
+.sketch-stage-add span { font-size: 12px; font-weight: 600; }
+.sketch-stage-add:hover { border-color: var(--accent); color: var(--accent); }
+
+/* ---- sketch upload history (image → resulting board) */
+.sketch-hist { margin-top: 26px; }
+.sketch-hist .lbl { font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 10px; }
+.sketch-hist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.sketch-hist-card {
+  position: relative; display: flex; flex-direction: column; gap: 8px;
+  border: 1px solid var(--border); border-radius: 14px; background: var(--panel); padding: 10px;
+}
+.sketch-hist-card.openable { cursor: pointer; }
+.sketch-hist-card.openable:hover { border-color: var(--accent); box-shadow: var(--shadow-soft, 0 2px 10px rgba(20, 30, 60, .06)); }
+.sketch-hist-card .imgs { display: flex; align-items: center; gap: 8px; }
+.sketch-hist-card .shot {
+  flex: 1 1 0; min-width: 0; height: 96px; object-fit: contain; background: #fff;
+  border: 1px solid var(--border-faint); border-radius: 9px;
+}
+.sketch-hist-card .shot.ph { display: flex; align-items: center; justify-content: center; color: var(--faint); font-size: 18px; }
+.sketch-hist-card .shot.ph.err { color: var(--danger); }
+.sketch-hist-card .arr { flex: none; color: var(--faint-2); font-size: 15px; }
+.sketch-hist-card .meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sketch-hist-card .nm { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sketch-hist-card .sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sketch-hist-card .jobs-x { position: absolute; top: 8px; right: 8px; }
+
+@media (max-width: 520px) {
+  .draft-foot { flex-direction: column; align-items: stretch; }
+  .draft-foot .btn { justify-content: center; }
+  .draft-steps { flex-direction: column; }
+  .sketch-hist-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ---- reduced motion: everything lands in its final state ------------------ */
+@media (prefers-reduced-motion: reduce) {
+  .draft-card, .draft-result { animation: none; }
+  .draft-stroke { transition: none; }
+  .draft-result-svg.inked .mini-node, .draft-result-svg.inked .mini-edge { animation: none; opacity: 1; }
+  .draft-dot.live, .draft-steps li.now::before { animation: none; }
+}

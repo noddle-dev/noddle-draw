@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import html
+import math
 import re
 import urllib.parse
 import zlib
@@ -39,7 +40,7 @@ from defusedxml.ElementTree import fromstring as _safe_fromstring
 _MAX_XML_BYTES = 5_000_000
 _MAX_CELLS = 3_000
 # Cap on decompressed <diagram> size — a small deflate payload can inflate to
-# gigabytes (decompression bomb); stop well before that.
+# gigabytes (decompression bomb). One budget for ALL pages of a file.
 _MAX_INFLATED_BYTES = 8_000_000
 
 _DEFAULT_W, _DEFAULT_H = 120.0, 60.0
@@ -130,24 +131,40 @@ def _color(style: dict[str, str], key: str, fallback: str) -> str:
     v = style.get(key, "")
     if re.match(r"^#[0-9a-fA-F]{3,8}$", v):
         return v
+    if v == "none":  # draw.io's "no fill"/"no line" — never paint the default blue
+        return "transparent"
     return fallback
+
+
+def _num(v: object, default: float = 0.0) -> float:
+    """A finite float from an XML attribute; garbage / NaN / inf → default.
+    (A bare ``float()`` raised ValueError → an unhandled 500 on hand-edited
+    files, and ``"NaN"`` parsed fine and then broke the client's JSON.)"""
+    if v is None or v == "":
+        return default
+    try:
+        f = float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
 
 
 # ---- decompress / page discovery ---------------------------------------------
 
 
-def _decode_diagram_text(text: str) -> ET.Element:
-    """The compressed <diagram> payload: base64 → raw-deflate → urldecode."""
+def _decode_diagram_text(text: str, budget: int) -> tuple[ET.Element, int]:
+    """The compressed <diagram> payload: base64 → raw-deflate → urldecode.
+    Inflates at most ``budget`` bytes; returns the element and what is left."""
     try:
         raw = base64.b64decode(text.strip(), validate=True)
-        # Bounded inflate: stop at the cap so a decompression bomb can't
-        # exhaust memory. unconsumed_tail non-empty ⇒ payload exceeds the cap.
         d = zlib.decompressobj(-15)
-        inflated = d.decompress(raw, _MAX_INFLATED_BYTES)
-        if d.unconsumed_tail:
+        inflated = d.decompress(raw, budget + 1)
+        if len(inflated) > budget:
             raise InvalidDrawio("Diagram content is too large to import.")
+        if not d.eof:
+            raise InvalidDrawio("Could not decompress the diagram content.")
         xml_text = urllib.parse.unquote(inflated.decode("utf-8"))
-        return _safe_fromstring(xml_text)
+        return _safe_fromstring(xml_text), budget - len(inflated)
     except InvalidDrawio:
         raise
     except Exception as e:  # noqa: BLE001 — any failure = not a drawio payload
@@ -161,11 +178,12 @@ def _models(root: ET.Element) -> list[tuple[str, ET.Element]]:
     if root.tag != "mxfile":
         raise InvalidDrawio("File is not a draw.io format (mxfile).")
     pages: list[tuple[str, ET.Element]] = []
+    budget = _MAX_INFLATED_BYTES
     for i, diagram in enumerate(root.findall("diagram")):
         name = diagram.get("name") or f"Page {i + 1}"
         model = diagram.find("mxGraphModel")
         if model is None:
-            model = _decode_diagram_text(diagram.text or "")
+            model, budget = _decode_diagram_text(diagram.text or "", budget)
             if model.tag != "mxGraphModel":
                 inner = model.find("mxGraphModel")
                 if inner is None:
@@ -246,8 +264,9 @@ def drawio_to_diagram(xml_text: str) -> dict:
             if cell.get("vertex") == "1":
                 g = _geometry(cell)
                 if g is not None:
-                    local_xy[cid] = (float(g.get("x") or 0), float(g.get("y") or 0))
+                    local_xy[cid] = (_num(g.get("x")), _num(g.get("y")))
 
+        containers: list[dict] = []
         nodes: list[dict] = []
         edges: list[dict] = []
         node_ids: set[str] = set()
@@ -257,6 +276,8 @@ def drawio_to_diagram(xml_text: str) -> dict:
             cid = cell.get("id") or ""
             style = _parse_style(cell.get("style") or "")
 
+            if cell.get("visible") == "0":
+                continue  # hidden in draw.io → hidden here too
             if cell.get("vertex") == "1":
                 # child label cells of edges ride along as edge labels
                 if "edgeLabel" in (style.get("", "") + (cell.get("style") or "")):
@@ -269,10 +290,10 @@ def drawio_to_diagram(xml_text: str) -> dict:
                 if g is None:
                     continue
                 ox, oy = _abs_origin(cid, parents, local_xy)
-                x = float(g.get("x") or 0) + ox
-                y = float(g.get("y") or 0) + oy
-                w = float(g.get("width") or _DEFAULT_W)
-                h = float(g.get("height") or _DEFAULT_H)
+                x = _num(g.get("x")) + ox
+                y = _num(g.get("y")) + oy
+                w = _num(g.get("width"), _DEFAULT_W) or _DEFAULT_W
+                h = _num(g.get("height"), _DEFAULT_H) or _DEFAULT_H
                 is_container = (
                     style.get("", "") in ("group", "swimlane")
                     or style.get("shape") == "swimlane"
@@ -291,11 +312,18 @@ def drawio_to_diagram(xml_text: str) -> dict:
                         style, "fillColor", "#f8fafc" if is_container else _NODE_FILL
                     ),
                     "stroke": _color(style, "strokeColor", _NODE_STROKE),
-                    "strokeWidth": float(style.get("strokeWidth") or 2),
+                    "strokeWidth": _num(style.get("strokeWidth"), 2),
                 }
-                # Containers render first → background (noddle z = insertion order).
+                if style.get("", "") == "text" and not style.get("shape"):
+                    # a free text label, not a sticky note: no box at all
+                    node["kind"] = "rect"
+                    node["fill"] = _color(style, "fillColor", "transparent")
+                    node["stroke"] = _color(style, "strokeColor", "transparent")
+                # Containers render first → background (noddle z = insertion
+                # order), in DOCUMENT order so an outer swimlane stays behind
+                # the inner one (insert(0) used to stack them reversed).
                 if is_container:
-                    nodes.insert(0, node)
+                    containers.append(node)
                 else:
                     nodes.append(node)
                 node_ids.add(cid)
@@ -303,6 +331,8 @@ def drawio_to_diagram(xml_text: str) -> dict:
             elif cell.get("edge") == "1":
                 g = _geometry(cell)
                 src, tgt = cell.get("source"), cell.get("target")
+                # Points of an edge INSIDE a group/swimlane are relative to it.
+                ex, ey = _abs_origin(cid, parents, local_xy)
 
                 def endpoint(ref: str | None, as_attr: str) -> dict:
                     if ref:
@@ -313,8 +343,8 @@ def drawio_to_diagram(xml_text: str) -> dict:
                     return {
                         "kind": "free",
                         "point": {
-                            "x": float(pt.get("x") or 0) if pt is not None else 0.0,
-                            "y": float(pt.get("y") or 0) if pt is not None else 0.0,
+                            "x": (_num(pt.get("x")) if pt is not None else 0.0) + ex,
+                            "y": (_num(pt.get("y")) if pt is not None else 0.0) + ey,
                         },
                     }
 
@@ -324,7 +354,7 @@ def drawio_to_diagram(xml_text: str) -> dict:
                     if arr is not None:
                         for p in arr.findall("mxPoint"):
                             waypoints.append(
-                                {"x": float(p.get("x") or 0), "y": float(p.get("y") or 0)}
+                                {"x": _num(p.get("x")) + ex, "y": _num(p.get("y")) + ey}
                             )
                 edge = {
                     "id": cid,
@@ -335,7 +365,7 @@ def drawio_to_diagram(xml_text: str) -> dict:
                     and style.get("", "") != "orthogonalEdgeStyle"
                     else "elbow",
                     "stroke": _color(style, "strokeColor", _EDGE_STROKE),
-                    "strokeWidth": float(style.get("strokeWidth") or 2),
+                    "strokeWidth": _num(style.get("strokeWidth"), 2),
                     "endArrow": style.get("endArrow", "classic") != "none",
                     "startArrow": style.get("startArrow", "none") not in ("none", ""),
                 }
@@ -348,6 +378,7 @@ def drawio_to_diagram(xml_text: str) -> dict:
                     edge["waypoints"] = waypoints
                 edges.append(edge)
 
+        nodes = containers + nodes
         # Attach labels that lived on child edgeLabel cells; drop edges whose
         # node endpoints vanished (e.g. pointed at a filtered cell).
         for e in edges:

@@ -9,7 +9,16 @@
  * than a generic per-family placeholder. A hand-authored per-shape fallback is
  * kept for callers that pass no `build`.
  */
-import type { DiagramEdge, DiagramNode } from "../../editor-core/diagram";
+import { useMemo } from "react";
+import {
+  nodeCenter,
+  portPoint,
+  type Attachment,
+  type DiagramEdge,
+  type DiagramNode,
+  type Vec,
+} from "../../editor-core/diagram";
+import { shapeElement } from "../diagram";
 
 /** Minimal shape a template thumbnail needs (structural — see templates.ts). */
 export interface ThumbTemplate {
@@ -33,42 +42,38 @@ export function DocThumb({ accent }: { accent: string }) {
   );
 }
 
-/** A single node of the mini-render, drawn by kind at content coords. */
-function MiniNode({ n, sw }: { n: DiagramNode; sw: number }) {
-  const cx = n.x + n.w / 2;
-  const cy = n.y + n.h / 2;
-  const common = { fill: n.fill, stroke: n.stroke, strokeWidth: sw } as const;
-  switch (n.kind) {
-    case "ellipse":
-      return <ellipse cx={cx} cy={cy} rx={n.w / 2} ry={n.h / 2} {...common} />;
-    case "diamond":
-      return (
-        <polygon
-          points={`${cx},${n.y} ${n.x + n.w},${cy} ${cx},${n.y + n.h} ${n.x},${cy}`}
-          {...common}
-        />
-      );
-    default:
-      return (
-        <rect
-          x={n.x}
-          y={n.y}
-          width={n.w}
-          height={n.h}
-          rx={Math.min(16, n.h / 3)}
-          {...common}
-        />
-      );
-  }
+/** Where an edge endpoint sits on the mini-render (ports honoured, else centre). */
+function endPoint(a: Attachment, byId: Map<string, DiagramNode>): Vec | null {
+  if (a.kind === "free") return a.point;
+  const n = byId.get(a.nodeId);
+  if (!n) return null;
+  return a.kind === "port" ? portPoint(n, a.rel) : nodeCenter(n);
 }
 
 /**
- * Scale a template's real node/edge graph into a small, clean preview. Edges are
- * drawn as straight connectors between node centres (enough to read the shape of
- * a flow/tree/ERD/sequence); stroke widths track the board's extent so they stay
- * ~1px on the card in both themes (the thumb sits on the template's light soft bg).
+ * Scale a template's real node/edge graph into a small, clean preview. Nodes
+ * render through the SAME `shapeElement` the canvas uses (so cylinders, icons,
+ * stickies and chevrons read as themselves, exactly like the Library thumbs);
+ * edges are straight endpoint→endpoint lines; labels are omitted (unreadable at
+ * card size). Strokes are non-scaling (templates.css `.tpl-mini-svg`), so a
+ * 1600px board and a 600px one get the same crisp hairlines. Paint order
+ * follows `z` like the editor, legacy z-less nodes keeping insertion order.
  */
-function MiniDiagram({ nodes, edges }: { nodes: DiagramNode[]; edges: DiagramEdge[] }) {
+export function MiniDiagram({
+  nodes,
+  edges,
+  inked = false,
+  className = "tpl-mini-svg",
+  size = "88%",
+}: {
+  nodes: DiagramNode[];
+  edges: DiagramEdge[];
+  /** Stagger-in: shapes pop in one by one, then the arrows ink between them
+   * (`--i` per element, driven by CSS — the Generate hand-over uses it). */
+  inked?: boolean;
+  className?: string;
+  size?: string;
+}) {
   if (!nodes.length) return null;
   const pad = 26;
   let minX = Infinity;
@@ -81,35 +86,48 @@ function MiniDiagram({ nodes, edges }: { nodes: DiagramNode[]; edges: DiagramEdg
     maxX = Math.max(maxX, n.x + n.w);
     maxY = Math.max(maxY, n.y + n.h);
   }
-  const ox = minX - pad;
-  const oy = minY - pad;
-  const w = maxX - minX + pad * 2;
-  const h = maxY - minY + pad * 2;
-  const sw = Math.max(w, h) / 150;
   const byId = new Map(nodes.map((n) => [n.id, n]));
-  const center = (id: string | undefined) => {
-    const n = id ? byId.get(id) : undefined;
-    return n ? { x: n.x + n.w / 2, y: n.y + n.h / 2 } : null;
-  };
-
+  const ordered = nodes.map((n, i) => ({ n, z: n.z ?? i - nodes.length })).sort((a, b) => a.z - b.z);
   return (
     <svg
-      viewBox={`${ox} ${oy} ${w} ${h}`}
-      width="88%"
-      height="88%"
+      className={`${className}${inked ? " inked" : ""}`}
+      viewBox={`${minX - pad} ${minY - pad} ${maxX - minX + pad * 2} ${maxY - minY + pad * 2}`}
+      width={size}
+      height={size}
       preserveAspectRatio="xMidYMid meet"
-      style={{ display: "block" }}
+      aria-hidden="true"
+      style={{ display: "block", ...(inked ? { "--nodes": Math.min(nodes.length, 40) } : {}) } as React.CSSProperties}
     >
-      <g fill="none" stroke="#94a3b8" strokeWidth={sw} strokeLinecap="round">
-        {edges.map((e) => {
-          const a = center("nodeId" in e.source ? e.source.nodeId : undefined);
-          const b = center("nodeId" in e.target ? e.target.nodeId : undefined);
+      <g fill="none" strokeLinecap="round">
+        {edges.map((e, i) => {
+          const a = endPoint(e.source, byId);
+          const b = endPoint(e.target, byId);
           if (!a || !b) return null;
-          return <line key={e.id} x1={a.x} y1={a.y} x2={b.x} y2={b.y} />;
+          return (
+            <line
+              key={e.id}
+              x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+              stroke={e.stroke} strokeWidth={1}
+              pathLength={inked ? 1 : undefined}
+              className={inked ? "mini-edge" : undefined}
+              style={inked ? ({ "--i": Math.min(i, 40) } as React.CSSProperties) : undefined}
+            />
+          );
         })}
       </g>
-      {nodes.map((n) => (
-        <MiniNode key={n.id} n={n} sw={sw} />
+      {ordered.map(({ n }, i) => (
+        <g
+          key={n.id}
+          opacity={n.opacity}
+          className={inked ? "mini-node" : undefined}
+          style={inked ? ({ "--i": Math.min(i, 40) } as React.CSSProperties) : undefined}
+        >
+          {n.rotation ? (
+            <g transform={`rotate(${n.rotation} ${n.x + n.w / 2} ${n.y + n.h / 2})`}>{shapeElement(n)}</g>
+          ) : (
+            shapeElement(n)
+          )}
+        </g>
       ))}
     </svg>
   );
@@ -118,11 +136,10 @@ function MiniDiagram({ nodes, edges }: { nodes: DiagramNode[]; edges: DiagramEdg
 /** Template-card preview — real mini-render of `build()`, else per-family fallback. */
 export function TemplateThumb({ tpl }: { tpl: ThumbTemplate }) {
   const a = tpl.accent;
+  // build() is pure but not free (a board can be 100+ objects) — once per card.
+  const built = useMemo(() => (tpl.build && tpl.shape !== "blank" ? tpl.build() : null), [tpl]);
   if (tpl.shape === "blank") return null;
-  if (tpl.build) {
-    const { nodes, edges } = tpl.build();
-    return <MiniDiagram nodes={nodes} edges={edges} />;
-  }
+  if (built) return <MiniDiagram nodes={built.nodes} edges={built.edges} />;
   switch (tpl.shape) {
     case "retro":
       return (

@@ -25,6 +25,8 @@ with that provider.
 """
 from __future__ import annotations
 
+import logging
+import re
 import time
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -43,8 +45,11 @@ from app.services.ai import (
     AIService,
     AIUnavailable,
     ProviderSettings,
+    base_url_problem,
 )
 from app.services.pool import PoolLimited
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
@@ -82,6 +87,9 @@ def _settings_from_headers(request: Request) -> ProviderSettings | None:
             status_code=400,
             detail="Provider 'custom' needs X-AI-Base (an OpenAI-compatible base URL).",
         )
+    problem = base_url_problem(base) if provider == "custom" else None
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
     return ProviderSettings(
         provider=provider,
         api_key=key,
@@ -116,6 +124,12 @@ def _resolve_backend(request: Request) -> ProviderSettings | None:
             raise HTTPException(status_code=e.status, detail=str(e))
         return free_pool.settings()
     raise HTTPException(status_code=503, detail=_NO_BACKEND)
+
+
+def _bad_output(e: AIBadOutput, backend: ProviderSettings | None) -> dict:
+    """The 422 body. What a user-supplied address answered is not passed on."""
+    custom = backend is not None and backend.provider == "custom"
+    return {"message": str(e), "raw": "" if custom else e.raw}
 
 
 def _client_id(request: Request) -> str | None:
@@ -182,7 +196,7 @@ async def image_to_svg(
     except AIUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e))
     except AIBadOutput as e:
-        raise HTTPException(status_code=422, detail={"message": str(e), "raw": e.raw})
+        raise HTTPException(status_code=422, detail=_bad_output(e, backend))
     return SvgOut(svg=svg)
 
 
@@ -194,11 +208,20 @@ async def image_to_svg(
 # conversion.
 
 
+# A raster data URL and nothing else: the value goes back into an <img src>.
+_THUMB_RE = re.compile(r"data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+")
+_MAX_THUMB_CHARS = 120_000
+
+
 @router.post("/jobs/image-to-svg", status_code=202)
 async def submit_image_job(
     request: Request,
     file: UploadFile = File(...),
     prompt: str = Form(""),
+    # Small data-URL preview of the upload, kept on the job record so the
+    # history list can show it after a reload. Best-effort: junk is dropped.
+    thumb: str = Form(""),
+    palette: str = Form("board"),
 ) -> dict:
     cid = _client_id(request)
     if not cid:
@@ -216,15 +239,29 @@ async def submit_image_job(
     if len(raw) > _MAX_IMAGE_BYTES:
         raise HTTPException(status_code=413, detail="Image is too large (max 8MB).")
     backend = await run_in_threadpool(_resolve_backend, request)  # may 503 / 400 (Turnstile off-loop)
-    job = request.app.state.ai_jobs.submit(
-        user_id=cid,
-        name=file.filename or "sketch",
-        prompt=prompt.strip()[:2000],
-        raw=raw,
-        media_type=media_type,
-        backend=backend,
-        now=time.time(),
-    )
+    if not _THUMB_RE.fullmatch(thumb) or len(thumb) > _MAX_THUMB_CHARS:
+        thumb = ""
+    jobs = request.app.state.ai_jobs
+    # The first persist can be a database write — keep it off the event loop.
+    try:
+        job = await run_in_threadpool(
+            jobs.submit,
+            user_id=cid,
+            name=file.filename or "sketch",
+            prompt=prompt.strip()[:2000],
+            raw=raw,
+            media_type=media_type,
+            backend=backend,
+            now=time.time(),
+            thumb=thumb,
+            palette=palette,
+        )
+    except Exception:
+        logger.exception("could not queue an image job")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not queue the conversion — please try again.",
+        ) from None
     return job
 
 
@@ -262,13 +299,19 @@ def text_to_diagram(
 ) -> dict:
     if not body.text.strip():
         raise HTTPException(status_code=400, detail="Missing 'text' content.")
+    try:
+        image = validate_chat_image(body.image)
+    except ChatImageError as e:
+        raise HTTPException(status_code=413 if e.oversize else 400, detail=str(e))
     backend = _resolve_backend(request)
     try:
-        return service.text_to_diagram(body.text, body.format, settings=backend)
+        return service.text_to_diagram(
+            body.text, body.format, settings=backend, image=image, palette=body.palette
+        )
     except AIUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e))
     except AIBadOutput as e:
-        raise HTTPException(status_code=422, detail={"message": str(e), "raw": e.raw})
+        raise HTTPException(status_code=422, detail=_bad_output(e, backend))
 
 
 @router.post("/edit-diagram")
@@ -314,4 +357,4 @@ async def edit_diagram(
     except AIUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e))
     except AIBadOutput as e:
-        raise HTTPException(status_code=422, detail={"message": str(e), "raw": e.raw})
+        raise HTTPException(status_code=422, detail=_bad_output(e, backend))

@@ -54,6 +54,12 @@ x-websocket-protocol:
           late joiners do not resurrect deleted objects
     {"t": "meta", "name": str} — live board-name sync (edit-gated)
     {"t": "cursor", "x": float, "y": float, "pageId"?: str}
+    {"t": "follow", "target": int | null} — start/stop following a peer
+    {"t": "view", "pageId", "x", "y", "w", "h"} — visible content rect
+    {"t": "react", "kind": str, "x", "y", "pageId"} — ephemeral reaction from
+        a fixed list; open to view-only links
+    {"t": "ink", "pageId", "nodeIds", "edgeIds"} — edit-gated; "AI just
+        touched these"
   server_to_client: |
     {"t": "init", "diagram": {"nodes", "edges"} | null, "pages": [...],
      "pageId", "you": int, "may_edit": bool}
@@ -67,7 +73,16 @@ x-websocket-protocol:
     {"t": "bye", "id": int}
     {"t": "comments", "comments": [...]}
         — full list, pushed by the comments REST handlers after every mutation
-  close_codes: 4404 unknown/malformed doc id, 4403 legacy private board,
+    {"t": "follow", "id", "target"} — to others only
+    {"t": "view", "id", "pageId", "x", "y", "w", "h"} — to others only
+    {"t": "react", "id", "kind", "x", "y", "pageId", "name", "color"}
+    {"t": "ink", "id", "pageId", "nodeIds", "edgeIds"}
+  ephemeral: follow, view, react and ink are relayed and never stored; a
+    client ignores a "t" it does not know
+  limits: every frame type has a per-connection token bucket; frames over it
+    are dropped. The link policy is re-checked every 10 s on an open socket
+  close_codes: 4404 unknown/malformed doc id, 4403 legacy private board
+    or a page of another site,
     4001 evicted by a newer connection with the same clientId
   frame_cap: 1,200,000 bytes (the 1MB diagram cap + envelope headroom);
     oversized frames are dropped silently
@@ -422,6 +437,14 @@ paths:
               properties:
                 file: { type: string, format: binary }
                 prompt: { type: string }
+                thumb:
+                  type: string
+                  description: Small preview of the upload (png/jpeg/webp data
+                    URL, at most 120,000 characters); anything else is dropped
+                palette:
+                  type: string
+                  default: board
+                  description: Same values as TextToDiagramBody.palette
       responses:
         "200":
           description: SVG produced by the model (sanitized again on save)
@@ -509,7 +532,7 @@ paths:
     post:
       operationId: textToDiagram
       tags: [ai]
-      summary: Text or Mermaid → diagram JSON (grid coords laid out client-side)
+      summary: Text or Mermaid (plus an optional reference image) → diagram JSON
       security: [{ byokKey: [] }, {}]
       requestBody:
         required: true
@@ -523,6 +546,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Diagram" }
         "400": { $ref: "#/components/responses/Problem" }
+        "413": { $ref: "#/components/responses/Problem" }
         "422": { $ref: "#/components/responses/AIBadOutput" }
         "503": { $ref: "#/components/responses/Problem" }
   /api/ai/edit-diagram:
@@ -1181,6 +1205,15 @@ components:
           type: string
           enum: [text, mermaid]
           default: text
+        image:
+          type: [string, "null"]
+          description: Optional reference picture — data:image/(png|jpeg|webp)
+            base64, same size cap as the chat attachment
+        palette:
+          type: string
+          default: board
+          description: '"board" = the editor''s draw palette; "free" = the
+            prompt''s own colours decide. Anything else is read as "board"'
     EditDiagramBody:
       type: object
       required: [instruction, diagram]
@@ -1249,6 +1282,9 @@ components:
           description: The anonymous X-Client-Id bucket
         name: { type: string }
         prompt: { type: string }
+        thumb:
+          type: string
+          description: Small data-URL preview of the upload, empty when none
         doc_id:
           type: string
           description: The board a finished job created (empty until done)

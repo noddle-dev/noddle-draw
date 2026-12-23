@@ -36,6 +36,8 @@ services:
       - TURNSTILE_SECRET
       - TURNSTILE_SITE_KEY
       - NODDLE_ALLOWED_ORIGINS
+      - NODDLE_TRUST_X_REAL_IP
+      - AI_ALLOW_PRIVATE_BASE_URL
       # Optional object storage (B2/R2, S3-compatible) — rotated log segments.
       - S3_ENDPOINT_URL
       - S3_BUCKET

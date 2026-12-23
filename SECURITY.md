@@ -77,6 +77,13 @@ If you deploy noddle draw yourself:
 
 - serve it over HTTPS — BYOK keys transit as request headers;
 - set `NODDLE_ALLOWED_ORIGINS` tightly (production is same-origin);
+- put your reverse proxy's `Host` (or `X-Forwarded-Host`) through unchanged:
+  live collaboration only accepts pages of the same host and
+  `NODDLE_ALLOWED_ORIGINS`;
+- per-address limits count the socket peer. Behind a proxy that overwrites
+  `X-Real-IP`, set `NODDLE_TRUST_X_REAL_IP=1` (Railway is detected);
+- keep `AI_ALLOW_PRIVATE_BASE_URL` unset on a public instance; it lets visitors
+  point the "custom" AI provider at your own network;
 - if you enable the free AI pool (`OPENROUTER_POOL_KEY`), keep the per-IP
   limits, `POOL_DAILY_BUDGET`, and Cloudflare Turnstile guards on;
 - keep dependencies current.

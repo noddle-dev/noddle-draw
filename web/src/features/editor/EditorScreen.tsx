@@ -35,7 +35,7 @@ import { usePagesStore } from "../../state/pagesStore";
 const AUTOSAVE_MS = 1800;
 
 /** Status lines that are background noise, not news (there is no status bar). */
-const TOAST_SKIP = /^(Autosaved|Saving|Editing text|Loading|Opened)/;
+const TOAST_SKIP = /^(Autosaved|Saving|Editing text|Loading|Loaded|Opened|Ready\.)/;
 /** Every toast lives exactly this long (3s, then it fades). */
 const TOAST_MS = 3000;
 /** A neutral hint already shown is not repeated within this window. */
@@ -119,6 +119,16 @@ export function EditorScreen() {
 
   // Start diagram-layer undo/redo checkpointing (idempotent).
   useEffect(startDiagramHistory, []);
+
+  // A presentation belongs to ONE board. Leaving it (browser Back to the
+  // dashboard, a popstate to another /d/{id}, ☰ → Open recent) used to leave
+  // `presenting` true in the shell store, so the NEXT board opened straight
+  // into a fullscreen presentation. End it whenever the board changes or the
+  // editor unmounts; the palette is per-board too.
+  useEffect(
+    () => () => useAppStore.setState({ presenting: false, paletteOpen: false }),
+    [docId],
+  );
 
   // Right-click a diagram object (or a multi-selection) → context menu with
   // AI-enrich / group-by / z-order / delete.
